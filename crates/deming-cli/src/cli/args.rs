@@ -227,6 +227,17 @@ pub enum RunAction {
     Submit {
         /// Path to the TestJobSpec JSON file.
         job_file: PathBuf,
+        /// Use this UUID as the run id instead of a random one (lets the caller know the id
+        /// while the run is still going, e.g. for `run abort`).
+        #[arg(long)]
+        run_id: Option<uuid::Uuid>,
+    },
+    /// Capture the main window of a running process (any PID) into a PNG file.
+    Capture {
+        /// OS process id whose largest visible window is captured.
+        pid: u32,
+        /// Output PNG path.
+        out: PathBuf,
     },
     /// Show the manifest/status of a run.
     Status {

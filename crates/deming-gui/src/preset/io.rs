@@ -209,6 +209,7 @@ impl InstanceDraft {
                 None
             },
             jvm_args: split_whitespace_args(&self.jvm_args_text),
+                game_dir: None,
             game_args: split_whitespace_args(&self.game_args_text),
             test_rule: self.test_rule.to_rule()?,
         })
@@ -432,6 +433,7 @@ mod tests {
                     ram_mb: Some(2048),
                     cpu_cores: Some(2),
                     jvm_args: vec!["-XX:+UseG1GC".to_string()],
+                game_dir: None,
                     game_args: vec!["--width".to_string(), "1280".to_string()],
                     test_rule: TestCompletionRule::Composite(vec![
                         TestCompletionRule::ExitCodeZero,
@@ -457,6 +459,7 @@ mod tests {
                     ram_mb: None,
                     cpu_cores: None,
                     jvm_args: vec![],
+                game_dir: None,
                     game_args: vec![],
                     test_rule: TestCompletionRule::ExitCodeZero,
                 },

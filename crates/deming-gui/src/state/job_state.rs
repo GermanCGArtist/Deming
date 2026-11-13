@@ -334,6 +334,7 @@ mod tests {
                 ram_mb: Some(1536),
                 cpu_cores: Some(2),
                 jvm_args: vec![],
+                game_dir: None,
                 game_args: vec![],
                 test_rule: TestCompletionRule::ExitCodeZero,
             }],

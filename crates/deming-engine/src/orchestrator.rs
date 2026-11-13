@@ -557,10 +557,13 @@ async fn run_single_instance(
     account_store: AccountStore,
     on_instance_registered: Option<InstanceRegisteredCallback>,
 ) -> InstanceResult {
-    let instance_dir = config
-        .instances_dir()
-        .join(run_id.to_string())
-        .join(&inst.id);
+    let instance_dir = match &inst.game_dir {
+        Some(dir) => dir.clone(),
+        None => config
+            .instances_dir()
+            .join(run_id.to_string())
+            .join(&inst.id),
+    };
 
     let inst_abort = AbortHandle::new();
     if let Some(ref cb) = on_instance_registered {

@@ -139,7 +139,7 @@ fn cli_parses_run_and_mcp_commands() {
         submit.command,
         Some(Commands::Run(r)) if matches!(
             r.action,
-            RunAction::Submit { ref job_file } if job_file == &PathBuf::from("job.json")
+            RunAction::Submit { ref job_file, .. } if job_file == &PathBuf::from("job.json")
         )
     ));
 

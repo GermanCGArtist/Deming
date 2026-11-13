@@ -18,7 +18,9 @@ use super::args::{
     ConfigSetArgs, RunAction, RunCommand, SearchArgs, SyncArgs,
 };
 use crate::mcp;
-use crate::orchestrator::{default_config_path, execute_job_with_ipc, DEFAULT_MSA_CLIENT_ID};
+use crate::orchestrator::{
+    default_config_path, execute_job_with_ipc_options, JobExecutionOptions, DEFAULT_MSA_CLIENT_ID,
+};
 use crate::pack_ops::{add_mod_to_manifest, resolve_default_manifest_path, search_mods, sync_manifest};
 
 /// Applies [`ConfigSetArgs`] to a [`DemingConfig`].
@@ -191,7 +193,7 @@ async fn handle_run(cmd: RunCommand, config: &DemingConfig, json_out: bool) -> R
     let reader = RunArchiveReader::new(config.runs_dir());
 
     match cmd.action {
-        RunAction::Submit { job_file } => {
+        RunAction::Submit { job_file, run_id } => {
             let raw = std::fs::read_to_string(&job_file)
                 .with_context(|| format!("failed to read job file {}", job_file.display()))?;
             let job: TestJobSpec = serde_json::from_str(&raw)
@@ -204,7 +206,11 @@ async fn handle_run(cmd: RunCommand, config: &DemingConfig, json_out: bool) -> R
                     let _ = abort_for_sig.abort();
                 }
             });
-            let manifest = execute_job_with_ipc(config, &job, abort).await?;
+            let options = JobExecutionOptions {
+                run_id,
+                ..JobExecutionOptions::default()
+            };
+            let manifest = execute_job_with_ipc_options(config, &job, abort, options).await?;
             sig_task.abort();
 
             if json_out {
@@ -223,6 +229,14 @@ async fn handle_run(cmd: RunCommand, config: &DemingConfig, json_out: bool) -> R
                         inst.reason.as_deref().unwrap_or("")
                     );
                 }
+            }
+        }
+        RunAction::Capture { pid, out } => {
+            let path = deming_runner::capture_pid_to_png(pid, &out)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&json!({ "pid": pid, "path": path }))?);
+            } else {
+                println!("Captured screenshot: {}", path.display());
             }
         }
         RunAction::Status { run_id } => {

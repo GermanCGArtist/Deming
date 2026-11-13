@@ -76,6 +76,12 @@ pub struct InstanceSpec {
     pub ram_mb: Option<u64>,
     /// Optional CPU core limit; falls back to global default if `None`.
     pub cpu_cores: Option<usize>,
+    /// Use this directory as the instance's game directory (`--gameDir`) instead of the
+    /// per-run directory under the workspace. It is created if missing and is neither cleaned
+    /// nor deleted by Deming, so callers can pre-populate it (options.txt, config, worlds, mods)
+    /// and read results back from it (reports matched by `GameTestReport`) after the run.
+    #[serde(default)]
+    pub game_dir: Option<PathBuf>,
     /// Additional JVM arguments.
     #[serde(default)]
     pub jvm_args: Vec<String>,
@@ -157,6 +163,7 @@ mod tests {
                     ram_mb: Some(2048),
                     cpu_cores: Some(2),
                     jvm_args: vec!["-XX:+UseG1GC".to_string()],
+                game_dir: None,
                     game_args: vec!["--width".to_string(), "1280".to_string()],
                     test_rule: TestCompletionRule::Composite(vec![
                         TestCompletionRule::ExitCodeZero,
@@ -182,6 +189,7 @@ mod tests {
                     ram_mb: None,
                     cpu_cores: None,
                     jvm_args: vec![],
+                game_dir: None,
                     game_args: vec![],
                     test_rule: TestCompletionRule::ExitCodeZero,
                 },

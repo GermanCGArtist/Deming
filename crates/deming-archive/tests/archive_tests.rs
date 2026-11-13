@@ -41,6 +41,7 @@ fn sample_manifest(run_id: Uuid, job_name: &str, status: RunStatus) -> RunManife
                 ram_mb: Some(2048),
                 cpu_cores: Some(2),
                 jvm_args: vec![],
+                game_dir: None,
                 game_args: vec![],
                 test_rule: TestCompletionRule::ExitCodeZero,
             }],
