@@ -8,6 +8,7 @@ description = "Core domain types, configuration, specifications, and event schem
 [dependencies]
 chrono = { workspace = true }
 dirs = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

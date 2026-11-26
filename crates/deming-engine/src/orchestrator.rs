@@ -1,5 +1,6 @@
 //! End-to-end test job orchestrator shared by CLI, MCP, and GUI.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +20,8 @@ use deming_fetch::{
 };
 use deming_ipc::{IpcClient, IpcMessage, IpcServer};
 use deming_runner::{
-    evaluate_rule, index_screenshots, run_client, AbortHandle, ClientLaunchConfig,
-    EvaluationContext, ResourceScheduler, ServerLaunchConfig, ServerProcess,
+    capture_instance_screenshot, evaluate_rule, index_screenshots, run_client, AbortHandle,
+    ClientLaunchConfig, EvaluationContext, ResourceScheduler, ServerLaunchConfig, ServerProcess,
 };
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
@@ -142,6 +143,9 @@ pub async fn execute_job_with_options(
     ipc: Option<&IpcClient>,
     options: JobExecutionOptions,
 ) -> Result<RunManifest> {
+    let expanded_job = job.expanded();
+    let job = &expanded_job;
+
     let mut abs_config = config.clone();
     if abs_config.workspace_dir.is_relative() {
         abs_config.workspace_dir = std::env::current_dir()
@@ -171,6 +175,8 @@ pub async fn execute_job_with_options(
             finished_at: None,
             log_path: None,
             screenshots: Vec::new(),
+            duration_ms: None,
+            attempts: 0,
         })
         .collect();
 
@@ -245,10 +251,17 @@ pub async fn execute_job_with_options(
         }
     });
 
-    // Optional IPC command listener for remote AbortRun / AbortAll.
+    // Track live instance PIDs + working dirs for headless IPC RequestScreenshot support.
+    let live_pids: Arc<Mutex<HashMap<String, (u32, PathBuf)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let (srv_cmd_tx, mut srv_cmd_rx) = mpsc::unbounded_channel::<String>();
+
+    // Optional IPC command listener for remote AbortRun / AbortAll / RequestScreenshot / SendServerCommand.
     let ipc_listener_task = ipc.filter(|c| c.is_connected()).cloned().map(|client| {
         let abort_clone = Arc::clone(&abort);
         let target_run_id = run_id.to_string();
+        let pids_ref = Arc::clone(&live_pids);
+        let srv_tx = srv_cmd_tx.clone();
         tokio::spawn(async move {
             while let Ok(Some(msg)) = client.recv().await {
                 match msg {
@@ -259,6 +272,68 @@ pub async fn execute_job_with_options(
                     IpcMessage::AbortRun { run_id: rid } if rid == target_run_id => {
                         let _ = abort_clone.abort();
                         break;
+                    }
+                    IpcMessage::RequestScreenshot {
+                        run_id: rid,
+                        instance_id,
+                    } if rid == target_run_id => {
+                        let lookup = {
+                            let guard = pids_ref.lock().await;
+                            guard.get(&instance_id).cloned()
+                        };
+                        match lookup {
+                            Some((pid, dir)) => {
+                                match capture_instance_screenshot(pid, &dir, Some("live")) {
+                                    Ok(path) => {
+                                        let _ = client
+                                            .screenshot_result(
+                                                rid,
+                                                instance_id,
+                                                Some(path.to_string_lossy().into_owned()),
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = client
+                                            .screenshot_result(
+                                                rid,
+                                                instance_id,
+                                                None,
+                                                Some(err.to_string()),
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            None => {
+                                let _ = client
+                                    .screenshot_result(
+                                        rid,
+                                        instance_id,
+                                        None,
+                                        Some("instance PID not currently running".to_string()),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    IpcMessage::SendServerCommand {
+                        run_id: rid,
+                        command,
+                    } if rid == target_run_id => {
+                        let ok = srv_tx.send(command).is_ok();
+                        let _ = client
+                            .send(&IpcMessage::ServerCommandResult {
+                                run_id: rid,
+                                accepted: ok,
+                                error: if ok {
+                                    None
+                                } else {
+                                    Some("server command channel closed".to_string())
+                                },
+                            })
+                            .await;
                     }
                     _ => {}
                 }
@@ -435,7 +510,18 @@ pub async fn execute_job_with_options(
         }
     };
 
-    if server_process.is_some() {
+    let server_handle = server_process.map(|p| Arc::new(Mutex::new(p)));
+    let srv_cmd_task = server_handle.as_ref().map(|srv_arc| {
+        let srv_clone = Arc::clone(srv_arc);
+        tokio::spawn(async move {
+            while let Some(cmd) = srv_cmd_rx.recv().await {
+                let mut guard = srv_clone.lock().await;
+                let _ = guard.send_command(&cmd).await;
+            }
+        })
+    });
+
+    if server_handle.is_some() {
         manifest.server_log_path = Some(PathBuf::from("server").join("latest.log"));
     }
 
@@ -454,6 +540,7 @@ pub async fn execute_job_with_options(
         let connect_clone = connect_target.clone();
         let timeout_secs = job.timeout_secs;
         let on_inst_cb = options.on_instance_registered.clone();
+        let pids_clone = Arc::clone(&live_pids);
 
         join_set.spawn(async move {
             run_single_instance(
@@ -469,6 +556,7 @@ pub async fn execute_job_with_options(
                 modrinth_clone,
                 store_clone,
                 on_inst_cb,
+                pids_clone,
             )
             .await
         });
@@ -477,7 +565,13 @@ pub async fn execute_job_with_options(
     let mut results = Vec::with_capacity(job.instances.len());
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(res) => results.push(res),
+            Ok(res) => {
+                let failed = !res.passed && res.state != InstanceState::Aborted;
+                results.push(res);
+                if job.fail_fast && failed && !abort.is_aborted() {
+                    let _ = abort.abort();
+                }
+            }
             Err(e) => {
                 results.push(InstanceResult {
                     instance_id: "unknown".to_string(),
@@ -489,13 +583,41 @@ pub async fn execute_job_with_options(
                     finished_at: Some(Utc::now()),
                     log_path: None,
                     screenshots: Vec::new(),
+                    duration_ms: None,
+                    attempts: 1,
                 });
+                if job.fail_fast && !abort.is_aborted() {
+                    let _ = abort.abort();
+                }
             }
         }
     }
 
-    if let Some(mut server) = server_process {
-        let _ = server.shutdown(Duration::from_secs(10)).await;
+    drop(srv_cmd_tx);
+    if let Some(t) = srv_cmd_task {
+        t.abort();
+    }
+
+    // Evaluate optional server completion rule (supports server-only test jobs).
+    let mut server_passed = true;
+    if let Some(srv_arc) = server_handle {
+        let mut srv = srv_arc.lock().await;
+        let srv_logs = srv.logs();
+        let srv_exit = srv.shutdown(Duration::from_secs(10)).await.ok().flatten();
+        if let Some(server_spec) = &job.server {
+            if let Some(rule) = &server_spec.test_rule {
+                let eval_ctx = EvaluationContext {
+                    exit_code: srv_exit,
+                    timed_out: false,
+                    aborted: abort.is_aborted(),
+                    logs: srv_logs,
+                    instance_dir: config.servers_dir().join(run_id.to_string()),
+                };
+                server_passed = evaluate_rule(rule, &eval_ctx)
+                    .map(|r| r.passed)
+                    .unwrap_or(false);
+            }
+        }
     }
 
     if let Some(listener) = ipc_listener_task {
@@ -504,7 +626,11 @@ pub async fn execute_job_with_options(
 
     let any_aborted =
         abort.is_aborted() || results.iter().any(|r| r.state == InstanceState::Aborted);
-    let all_passed = !results.is_empty() && results.iter().all(|r| r.passed);
+    let all_passed = if results.is_empty() {
+        job.server.is_some() && server_passed
+    } else {
+        results.iter().all(|r| r.passed) && server_passed
+    };
     let final_status = if any_aborted {
         RunStatus::Aborted
     } else if all_passed {
@@ -556,6 +682,7 @@ async fn run_single_instance(
     modrinth: ModrinthClient,
     account_store: AccountStore,
     on_instance_registered: Option<InstanceRegisteredCallback>,
+    live_pids: Arc<Mutex<HashMap<String, (u32, PathBuf)>>>,
 ) -> InstanceResult {
     let instance_dir = match &inst.game_dir {
         Some(dir) => dir.clone(),
@@ -577,40 +704,13 @@ async fn run_single_instance(
         let _ = inst_abort_link.abort();
     });
 
-    let ram_mb = inst
-        .ram_mb
-        .unwrap_or(config.global_limits.default_instance_ram_mb);
-
-    let _permit = match scheduler.acquire(ram_mb, Some(&inst_abort)).await {
-        Ok(p) => p,
-        Err(e) => {
-            abort_link_task.abort();
-            let state = if inst_abort.is_aborted() || run_abort.is_aborted() {
-                InstanceState::Aborted
-            } else {
-                InstanceState::Failed
-            };
-            emit_instance_state(&event_tx, run_id, &inst.id, state, Some(e.to_string()));
-            return InstanceResult {
-                instance_id: inst.id,
-                state,
-                exit_code: None,
-                passed: false,
-                reason: Some(e.to_string()),
-                started_at: None,
-                finished_at: Some(Utc::now()),
-                log_path: None,
-                screenshots: Vec::new(),
-            };
-        }
-    };
-
+    // Phase 1 (Prepare): resolve Java, loader, mods, and account BEFORE acquiring a JVM RAM/slot permit.
     emit_instance_state(
         &event_tx,
         run_id,
         &inst.id,
         InstanceState::Preparing,
-        Some("resolving runtime, loader, mods, and account".to_string()),
+        Some("pre-warming runtime, loader, mods, and account".to_string()),
     );
 
     if let Err(e) = tokio::fs::create_dir_all(&instance_dir).await {
@@ -690,152 +790,236 @@ async fn run_single_instance(
         }
     };
 
-    let pid_tx = event_tx.clone();
-    let pid_inst_id = inst.id.clone();
+    let ram_mb = inst
+        .ram_mb
+        .unwrap_or(config.global_limits.default_instance_ram_mb);
 
-    let launch_cfg = ClientLaunchConfig {
-        run_id,
-        java_exe: java.executable,
-        instance_dir: instance_dir.clone(),
-        spec: inst.clone(),
-        main_class: if profile.main_class.is_empty() {
-            None
-        } else {
-            Some(profile.main_class)
-        },
-        classpath: profile.classpath,
-        natives_dir: Some(profile.natives_dir),
-        assets_dir: Some(profile.assets_dir),
-        asset_index: Some(profile.asset_index),
-        access_token,
-        ram_mb,
-        cpu_cores: Some(
-            inst.cpu_cores
-                .unwrap_or(config.global_limits.default_cpu_cores_per_instance),
-        ),
-        priority: config.global_limits.process_priority,
-        connect_server,
-        timeout_secs,
-        extra_jvm_args: strip_unexpanded_mojang_args(&profile.jvm_args),
-        extra_game_args: strip_unexpanded_mojang_args(&profile.game_args),
-        on_pid: Some(Arc::new(move |pid| {
-            let _ = pid_tx.send(RunEvent::InstanceStateChanged {
-                run_id,
-                instance_id: pid_inst_id.clone(),
-                state: InstanceState::Running,
-                message: Some(format!("pid={pid}")),
-                timestamp: Utc::now(),
-            });
-        })),
-    };
+    // Phase 2 (Execute): acquire RAM/slot permit only for JVM execution, with optional flake retries.
+    let max_attempts = inst.retries.saturating_add(1);
+    let mut last_result: Option<InstanceResult> = None;
 
-    let outcome = match run_client(launch_cfg, &inst_abort, Some(event_tx.clone())).await {
-        Ok(o) => {
-            abort_link_task.abort();
-            o
+    for attempt in 1..=max_attempts {
+        if inst_abort.is_aborted() || run_abort.is_aborted() {
+            break;
         }
-        Err(e) => {
-            abort_link_task.abort();
-            let state = if inst_abort.is_aborted() || run_abort.is_aborted() {
-                InstanceState::Aborted
+
+        let _permit = match scheduler.acquire(ram_mb, Some(&inst_abort)).await {
+            Ok(p) => p,
+            Err(e) => {
+                abort_link_task.abort();
+                let state = if inst_abort.is_aborted() || run_abort.is_aborted() {
+                    InstanceState::Aborted
+                } else {
+                    InstanceState::Failed
+                };
+                emit_instance_state(&event_tx, run_id, &inst.id, state, Some(e.to_string()));
+                return InstanceResult {
+                    instance_id: inst.id,
+                    state,
+                    exit_code: None,
+                    passed: false,
+                    reason: Some(e.to_string()),
+                    started_at: None,
+                    finished_at: Some(Utc::now()),
+                    log_path: None,
+                    screenshots: Vec::new(),
+                    duration_ms: None,
+                    attempts: attempt,
+                };
+            }
+        };
+
+        let pid_tx = event_tx.clone();
+        let pid_inst_id = inst.id.clone();
+        let pids_for_cb = Arc::clone(&live_pids);
+        let dir_for_cb = instance_dir.clone();
+
+        let launch_cfg = ClientLaunchConfig {
+            run_id,
+            java_exe: java.executable.clone(),
+            instance_dir: instance_dir.clone(),
+            spec: inst.clone(),
+            main_class: if profile.main_class.is_empty() {
+                None
             } else {
-                InstanceState::Failed
-            };
-            emit_instance_state(&event_tx, run_id, &inst.id, state, Some(e.to_string()));
-            return InstanceResult {
-                instance_id: inst.id,
-                state,
-                exit_code: None,
-                passed: false,
-                reason: Some(e.to_string()),
-                started_at: None,
-                finished_at: Some(Utc::now()),
-                log_path: None,
-                screenshots: Vec::new(),
-            };
-        }
-    };
+                Some(profile.main_class.clone())
+            },
+            classpath: profile.classpath.clone(),
+            natives_dir: Some(profile.natives_dir.clone()),
+            assets_dir: Some(profile.assets_dir.clone()),
+            asset_index: Some(profile.asset_index.clone()),
+            access_token: access_token.clone(),
+            ram_mb,
+            cpu_cores: Some(
+                inst.cpu_cores
+                    .unwrap_or(config.global_limits.default_cpu_cores_per_instance),
+            ),
+            priority: config.global_limits.process_priority,
+            connect_server: connect_server.clone(),
+            timeout_secs,
+            extra_jvm_args: strip_unexpanded_mojang_args(&profile.jvm_args),
+            extra_game_args: strip_unexpanded_mojang_args(&profile.game_args),
+            on_pid: Some(Arc::new(move |pid| {
+                let p_ref = Arc::clone(&pids_for_cb);
+                let id_c = pid_inst_id.clone();
+                let dir_c = dir_for_cb.clone();
+                tokio::spawn(async move {
+                    p_ref.lock().await.insert(id_c, (pid, dir_c));
+                });
+                let _ = pid_tx.send(RunEvent::InstanceStateChanged {
+                    run_id,
+                    instance_id: pid_inst_id.clone(),
+                    state: InstanceState::Running,
+                    message: Some(format!("pid={pid} (attempt {attempt}/{max_attempts})")),
+                    timestamp: Utc::now(),
+                });
+            })),
+        };
 
-    // Archive stdout/stderr logs and screenshots.
-    let mut archived_screenshots = Vec::new();
-    {
-        let mut writer = archive.lock().await;
-        let _ = writer.write_instance_log(&inst.id, "stdout.log", &outcome.stdout_lines.join("\n"));
-        let _ = writer.write_instance_log(&inst.id, "stderr.log", &outcome.stderr_lines.join("\n"));
+        let outcome = match run_client(launch_cfg, &inst_abort, Some(event_tx.clone())).await {
+            Ok(o) => {
+                live_pids.lock().await.remove(&inst.id);
+                o
+            }
+            Err(e) => {
+                live_pids.lock().await.remove(&inst.id);
+                let state = if inst_abort.is_aborted() || run_abort.is_aborted() {
+                    InstanceState::Aborted
+                } else {
+                    InstanceState::Failed
+                };
+                emit_instance_state(&event_tx, run_id, &inst.id, state, Some(e.to_string()));
+                last_result = Some(InstanceResult {
+                    instance_id: inst.id.clone(),
+                    state,
+                    exit_code: None,
+                    passed: false,
+                    reason: Some(e.to_string()),
+                    started_at: None,
+                    finished_at: Some(Utc::now()),
+                    log_path: None,
+                    screenshots: Vec::new(),
+                    duration_ms: None,
+                    attempts: attempt,
+                });
+                if state == InstanceState::Aborted || attempt >= max_attempts {
+                    break;
+                }
+                continue;
+            }
+        };
 
-        if let Ok(shots) = index_screenshots(&instance_dir) {
-            for shot_path in shots {
-                if let Ok(bytes) = std::fs::read(&shot_path) {
-                    let fname = shot_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("screenshot.png");
-                    if let Ok(saved_path) = writer.save_screenshot(&inst.id, fname, &bytes) {
-                        archived_screenshots.push(saved_path.clone());
-                        let _ = event_tx.send(RunEvent::ScreenshotCaptured {
-                            run_id,
-                            instance_id: inst.id.clone(),
-                            path: saved_path,
-                            timestamp: Utc::now(),
-                        });
+        let mut archived_screenshots = Vec::new();
+        {
+            let mut writer = archive.lock().await;
+            let _ = writer.write_instance_log(&inst.id, "stdout.log", &outcome.stdout_lines.join("\n"));
+            let _ = writer.write_instance_log(&inst.id, "stderr.log", &outcome.stderr_lines.join("\n"));
+
+            if let Ok(shots) = index_screenshots(&instance_dir) {
+                for shot_path in shots {
+                    if let Ok(bytes) = std::fs::read(&shot_path) {
+                        let fname = shot_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("screenshot.png");
+                        if let Ok(saved_path) = writer.save_screenshot(&inst.id, fname, &bytes) {
+                            archived_screenshots.push(saved_path.clone());
+                            let _ = event_tx.send(RunEvent::ScreenshotCaptured {
+                                run_id,
+                                instance_id: inst.id.clone(),
+                                path: saved_path,
+                                timestamp: Utc::now(),
+                            });
+                        }
                     }
                 }
             }
         }
+
+        let eval_ctx = EvaluationContext {
+            exit_code: outcome.exit_code,
+            timed_out: outcome.timed_out,
+            aborted: outcome.aborted,
+            logs: outcome.combined_logs,
+            instance_dir: instance_dir.clone(),
+        };
+
+        let eval = match evaluate_rule(&inst.test_rule, &eval_ctx) {
+            Ok(res) => res,
+            Err(e) => deming_runner::EvaluationResult {
+                passed: false,
+                reason: format!("rule evaluation error: {e}"),
+            },
+        };
+
+        let duration_ms = (outcome.finished_at - outcome.started_at)
+            .num_milliseconds()
+            .max(0) as u64;
+
+        let final_state = if outcome.aborted {
+            InstanceState::Aborted
+        } else if outcome.timed_out {
+            InstanceState::TimedOut
+        } else if eval.passed {
+            InstanceState::Passed
+        } else {
+            InstanceState::Failed
+        };
+
+        let log_rel = Path::new("instances").join(&inst.id).join("latest.log");
+        let res = InstanceResult {
+            instance_id: inst.id.clone(),
+            state: final_state,
+            exit_code: outcome.exit_code,
+            passed: eval.passed,
+            reason: Some(eval.reason.clone()),
+            started_at: Some(outcome.started_at),
+            finished_at: Some(outcome.finished_at),
+            log_path: Some(log_rel),
+            screenshots: archived_screenshots,
+            duration_ms: Some(duration_ms),
+            attempts: attempt,
+        };
+
+        if eval.passed || outcome.aborted || attempt >= max_attempts {
+            let _ = event_tx.send(RunEvent::TestEvaluated {
+                run_id,
+                instance_id: inst.id.clone(),
+                passed: eval.passed,
+                reason: eval.reason.clone(),
+                timestamp: Utc::now(),
+            });
+            emit_instance_state(
+                &event_tx,
+                run_id,
+                &inst.id,
+                final_state,
+                Some(eval.reason),
+            );
+            abort_link_task.abort();
+            return res;
+        }
+
+        emit_instance_state(
+            &event_tx,
+            run_id,
+            &inst.id,
+            InstanceState::Queued,
+            Some(format!(
+                "attempt {attempt}/{max_attempts} failed ({}); retrying...",
+                eval.reason
+            )),
+        );
+        last_result = Some(res);
     }
 
-    let eval_ctx = EvaluationContext {
-        exit_code: outcome.exit_code,
-        timed_out: outcome.timed_out,
-        aborted: outcome.aborted,
-        logs: outcome.combined_logs,
-        instance_dir,
-    };
-
-    let eval = match evaluate_rule(&inst.test_rule, &eval_ctx) {
-        Ok(res) => res,
-        Err(e) => deming_runner::EvaluationResult {
-            passed: false,
-            reason: format!("rule evaluation error: {e}"),
-        },
-    };
-
-    let _ = event_tx.send(RunEvent::TestEvaluated {
-        run_id,
-        instance_id: inst.id.clone(),
-        passed: eval.passed,
-        reason: eval.reason.clone(),
-        timestamp: Utc::now(),
-    });
-
-    let final_state = if outcome.aborted {
-        InstanceState::Aborted
-    } else if outcome.timed_out {
-        InstanceState::TimedOut
-    } else if eval.passed {
-        InstanceState::Passed
-    } else {
-        InstanceState::Failed
-    };
-
-    emit_instance_state(
-        &event_tx,
-        run_id,
-        &inst.id,
-        final_state,
-        Some(eval.reason.clone()),
-    );
-
-    let log_rel = Path::new("instances").join(&inst.id).join("latest.log");
-    InstanceResult {
-        instance_id: inst.id,
-        state: final_state,
-        exit_code: outcome.exit_code,
-        passed: eval.passed,
-        reason: Some(eval.reason),
-        started_at: Some(outcome.started_at),
-        finished_at: Some(outcome.finished_at),
-        log_path: Some(log_rel),
-        screenshots: archived_screenshots,
-    }
+    abort_link_task.abort();
+    last_result.unwrap_or_else(|| {
+        fail_result(
+            &event_tx,
+            run_id,
+            &inst.id,
+            "instance aborted before execution".to_string(),
+        )
+    })
 }

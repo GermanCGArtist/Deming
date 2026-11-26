@@ -1,9 +1,8 @@
-//! Deming CLI, job orchestrator, and stdio MCP server.
+//! Library exports for `deming-cli` (CLI, orchestrator, MCP server, bisector, crash analyzer).
 
+pub mod bisect;
 pub mod cli;
 pub mod crash_analyzer;
 pub mod mcp;
 pub mod orchestrator;
 pub mod pack_ops;
-
-pub use orchestrator::execute_job;

@@ -259,6 +259,19 @@ impl IpcClient {
         .await
     }
 
+    /// Helper to send a console command to a run's dedicated server stdin.
+    pub async fn send_server_command(
+        &self,
+        run_id: impl Into<String>,
+        command: impl Into<String>,
+    ) -> Result<bool> {
+        self.send(&IpcMessage::SendServerCommand {
+            run_id: run_id.into(),
+            command: command.into(),
+        })
+        .await
+    }
+
     /// Sends a `Ping` message to the server.
     pub async fn ping(&self) -> Result<bool> {
         self.send(&IpcMessage::Ping).await

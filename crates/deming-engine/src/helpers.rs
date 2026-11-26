@@ -161,6 +161,8 @@ pub(crate) fn fail_result(
         finished_at: Some(Utc::now()),
         log_path: None,
         screenshots: Vec::new(),
+        duration_ms: None,
+        attempts: 1,
     }
 }
 

@@ -542,8 +542,11 @@ async fn mcp_tools_call_config_account_and_list_runs() {
         spec: TestJobSpec {
             name: "mcp-smoke".to_string(),
             instances: vec![],
+            matrix: None,
             server: None,
             timeout_secs: 60,
+            fail_fast: false,
+            cloak_windows: false,
         },
         instances: vec![],
         server_log_path: None,

@@ -37,6 +37,10 @@ pub enum Commands {
     Add(AddArgs),
     /// Synchronize an instance's `mods/` directory and `deming.lock` with a manifest.
     Sync(SyncArgs),
+    /// Binary-search a crashing mods/ directory to isolate the culprit mod JAR.
+    Bisect(BisectArgs),
+    /// Check for, download, or fetch-and-build Deming updates from GitHub.
+    Update(UpdateCommand),
     /// Launch the stdio JSON-RPC 2.0 MCP server.
     Mcp,
 }
@@ -231,6 +235,9 @@ pub enum RunAction {
         /// while the run is still going, e.g. for `run abort`).
         #[arg(long)]
         run_id: Option<uuid::Uuid>,
+        /// Cloak all client windows on Windows during execution while keeping screenshots functional.
+        #[arg(long)]
+        cloak: bool,
     },
     /// Capture the main window of a running process (any PID) into a PNG file.
     Capture {
@@ -269,4 +276,59 @@ pub enum RunAction {
     },
     /// List archived and recent test runs.
     List,
+}
+
+#[derive(Debug, Args)]
+pub struct BisectArgs {
+    /// Target Minecraft version (e.g. `1.21.4`).
+    #[arg(long)]
+    pub mc_version: String,
+    /// Target mod loader.
+    #[arg(long, value_enum)]
+    pub loader: LoaderArg,
+    /// Path to the instance directory or `mods/` directory containing candidate JARs.
+    #[arg(long)]
+    pub mods_dir: PathBuf,
+    /// Regex matching a healthy startup/test pass.
+    #[arg(long, default_value = r"Sound engine started|Created: .* atlas|Done \(")]
+    pub success_regex: String,
+    /// Regex matching a crash or fatal error.
+    #[arg(long, default_value = r"FATAL|Crash report|MixinApplyError|ModResolutionException")]
+    pub failure_regex: String,
+    /// Timeout per bisection step in seconds.
+    #[arg(long, default_value_t = 120)]
+    pub timeout_secs: u64,
+    /// Cloak client windows on Windows during bisection.
+    #[arg(long, default_value_t = true)]
+    pub cloak: bool,
+    /// Preview candidate count and step estimate without running Minecraft.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateCommand {
+    #[command(subcommand)]
+    pub action: UpdateAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UpdateAction {
+    /// Check GitHub for newer Releases and branch commits.
+    Check {
+        /// Branch to check for source commits (default: `main`).
+        #[arg(long, default_value = "main")]
+        branch: String,
+    },
+    /// Download and install the latest prebuilt GitHub Release binary.
+    Install,
+    /// Fetch latest source from GitHub, run `cargo build --workspace --release`, and swap binaries.
+    Build {
+        /// Git branch, tag, or commit to fetch and build (default: `main`).
+        #[arg(long, default_value = "main")]
+        git_ref: String,
+        /// Optional local repository path (defaults to config `source_repo_dir` or `<workspace>/src/deming`).
+        #[arg(long)]
+        repo_dir: Option<PathBuf>,
+    },
 }

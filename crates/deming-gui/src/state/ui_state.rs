@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use deming_archive::{LogMatch, RetentionReport, RunInfo, ScreenshotInfo};
 use deming_core::{DemingConfig, DemingLockfile, ModsManifest, RunManifest};
-use deming_fetch::SyncPlan;
+use deming_fetch::{InstalledUpdateResult, SyncPlan, UpdateCheckResult};
 
 use crate::preset::BuilderState;
+use crate::theme::ThemePreset;
 
 use super::{AccountsState, DashboardState, SettingsDraft};
 
@@ -17,15 +18,17 @@ use super::{AccountsState, DashboardState, SettingsDraft};
 pub enum ActiveTab {
     Dashboard,
     TestBuilder,
+    McpHub,
     RunHistory,
     Accounts,
     Settings,
 }
 
 impl ActiveTab {
-    pub const ALL: [ActiveTab; 5] = [
+    pub const ALL: [ActiveTab; 6] = [
         Self::Dashboard,
         Self::TestBuilder,
+        Self::McpHub,
         Self::RunHistory,
         Self::Accounts,
         Self::Settings,
@@ -33,13 +36,33 @@ impl ActiveTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dashboard => "Dashboard",
-            Self::TestBuilder => "Test Builder",
-            Self::RunHistory => "Run History & Archive",
-            Self::Accounts => "Accounts",
-            Self::Settings => "Settings",
+            Self::Dashboard => "[=] LIVE RUNS",
+            Self::TestBuilder => "[#] TEST BUILDER",
+            Self::McpHub => "[@] AI / MCP HUB",
+            Self::RunHistory => "[~] HISTORY & ARCHIVE",
+            Self::Accounts => "[&] ACCOUNTS",
+            Self::Settings => "[*] CONFIG & UPDATES",
         }
     }
+}
+
+/// State for the built-in GitHub self-updater panel.
+#[derive(Debug, Clone, Default)]
+pub struct UpdaterUiState {
+    pub in_flight: bool,
+    pub branch: String,
+    pub last_check: Option<UpdateCheckResult>,
+    pub last_installed: Option<InstalledUpdateResult>,
+    pub progress_lines: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+/// State for the Ctrl+P Command Palette modal.
+#[derive(Debug, Clone, Default)]
+pub struct CommandPaletteState {
+    pub open: bool,
+    pub query: String,
+    pub focus_input: bool,
 }
 
 /// State for the Run History & Archive tab.
@@ -96,4 +119,7 @@ pub struct UiState {
     pub accounts: AccountsState,
     pub settings: SettingsDraft,
     pub diagnostics: ModSyncDiagnosticsState,
+    pub theme_preset: ThemePreset,
+    pub updater: UpdaterUiState,
+    pub cmd_palette: CommandPaletteState,
 }

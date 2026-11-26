@@ -310,14 +310,21 @@ impl ServerProcess {
                                 timestamp: Utc::now(),
                             });
                         }
-                        Ok(Self {
+                        let mut proc = Self {
                             port,
                             job,
                             child,
                             stdin,
                             logs,
                             tail_tasks,
-                        })
+                        };
+                        for cmd_line in &config.spec.on_ready_commands {
+                            let trimmed = cmd_line.trim().trim_start_matches('/');
+                            if !trimmed.is_empty() {
+                                let _ = proc.send_command(trimmed).await;
+                            }
+                        }
+                        Ok(proc)
                     }
                     Err(_) => {
                         let _ = job.terminate_all();
@@ -369,6 +376,21 @@ impl ServerProcess {
     /// Reference to the underlying [`JobHandle`].
     pub fn job(&self) -> &Arc<JobHandle> {
         &self.job
+    }
+
+    /// Sends a console command line to the dedicated server's stdin and flushes immediately.
+    pub async fn send_command(&mut self, command: &str) -> Result<()> {
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            DemingError::Process("server stdin is closed or unavailable".to_string())
+        })?;
+        let cleaned = command.trim().trim_start_matches('/');
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        stdin.write_all(cleaned.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok(())
     }
 
     /// Attempts a graceful `"stop"` command over stdin, then force-terminates the Job Object
@@ -436,6 +458,8 @@ mod tests {
                 ready_pattern: "Done".to_string(),
                 auto_connect_clients: true,
                 ram_mb: Some(1024),
+                on_ready_commands: vec![],
+                test_rule: None,
             },
             ram_mb: 1024,
             cpu_cores: None,

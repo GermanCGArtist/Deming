@@ -320,6 +320,10 @@ fn handle_incoming_ipc(
                 }
             }
         }
-        IpcMessage::RequestScreenshot { .. } | IpcMessage::Ping | IpcMessage::Pong => {}
+        IpcMessage::RequestScreenshot { .. }
+        | IpcMessage::SendServerCommand { .. }
+        | IpcMessage::ServerCommandResult { .. }
+        | IpcMessage::Ping
+        | IpcMessage::Pong => {}
     }
 }

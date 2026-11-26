@@ -39,6 +39,18 @@ pub enum IpcMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Send a console command to the dedicated server's stdin for an active run.
+    SendServerCommand {
+        run_id: String,
+        command: String,
+    },
+    /// Result of sending a server console command.
+    ServerCommandResult {
+        run_id: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Heartbeat ping message.
     Ping,
     /// Heartbeat pong response.
@@ -69,7 +81,9 @@ impl IpcMessage {
             | Self::RunStarted { run_id, .. }
             | Self::AbortRun { run_id }
             | Self::RequestScreenshot { run_id, .. }
-            | Self::ScreenshotResult { run_id, .. } => Some(run_id.as_str()),
+            | Self::ScreenshotResult { run_id, .. }
+            | Self::SendServerCommand { run_id, .. }
+            | Self::ServerCommandResult { run_id, .. } => Some(run_id.as_str()),
             Self::AbortAll | Self::Ping | Self::Pong => None,
         }
     }

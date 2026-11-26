@@ -337,9 +337,16 @@ mod tests {
                 game_dir: None,
                 game_args: vec![],
                 test_rule: TestCompletionRule::ExitCodeZero,
+                cloak: false,
+                retries: 0,
+                screenshot_on_failure: false,
+                screenshot_on_ready: false,
             }],
+            matrix: None,
             server: None,
             timeout_secs: 120,
+            fail_fast: false,
+            cloak_windows: false,
         };
 
         let run_id = Uuid::new_v4();

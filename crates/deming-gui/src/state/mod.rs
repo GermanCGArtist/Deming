@@ -6,4 +6,7 @@ mod ui_state;
 
 pub use config_state::{AccountsState, SettingsDraft};
 pub use job_state::{DashboardState, LiveInstanceState, LiveRunCard, ProgressInfo};
-pub use ui_state::{ActiveTab, HistoryState, ModSyncDiagnosticsState, StatusToast, UiState};
+pub use ui_state::{
+    ActiveTab, CommandPaletteState, HistoryState, ModSyncDiagnosticsState, StatusToast, UiState,
+    UpdaterUiState,
+};

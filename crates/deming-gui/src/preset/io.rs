@@ -212,6 +212,10 @@ impl InstanceDraft {
                 game_dir: None,
             game_args: split_whitespace_args(&self.game_args_text),
             test_rule: self.test_rule.to_rule()?,
+            cloak: false,
+            retries: 0,
+            screenshot_on_failure: false,
+            screenshot_on_ready: false,
         })
     }
 
@@ -281,6 +285,8 @@ impl ServerDraft {
             } else {
                 None
             },
+            on_ready_commands: vec![],
+            test_rule: None,
         }))
     }
 
@@ -339,8 +345,11 @@ impl BuilderState {
         Ok(TestJobSpec {
             name: name.to_string(),
             instances,
+            matrix: None,
             server,
             timeout_secs: self.timeout_secs,
+            fail_fast: false,
+            cloak_windows: false,
         })
     }
 
@@ -445,6 +454,10 @@ mod tests {
                             report_path_glob: "reports/*.xml".to_string(),
                         },
                     ]),
+                    cloak: false,
+                    retries: 0,
+                    screenshot_on_failure: false,
+                    screenshot_on_ready: false,
                 },
                 InstanceSpec {
                     id: "client-2".to_string(),
@@ -462,8 +475,13 @@ mod tests {
                 game_dir: None,
                     game_args: vec![],
                     test_rule: TestCompletionRule::ExitCodeZero,
+                    cloak: false,
+                    retries: 0,
+                    screenshot_on_failure: false,
+                    screenshot_on_ready: false,
                 },
             ],
+            matrix: None,
             server: Some(ServerSpec {
                 mc_version: "1.21.4".to_string(),
                 loader: ModLoader::Fabric,
@@ -478,8 +496,12 @@ mod tests {
                 ready_pattern: r"Done \([0-9.]+s\)! For help, type".to_string(),
                 auto_connect_clients: true,
                 ram_mb: Some(4096),
+                on_ready_commands: vec![],
+                test_rule: None,
             }),
             timeout_secs: 240,
+            fail_fast: false,
+            cloak_windows: false,
         };
 
         let draft = BuilderState::from_test_job_spec(&original);

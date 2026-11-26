@@ -21,8 +21,14 @@ Named in honor of W. Edwards Deming and the continuous improvement philosophy (P
 
 ## Key Features
 
-- 🤖 **AI-First JSON CLI & Model Context Protocol (MCP) Server**  
-  Built from the ground up for agentic workflows. Exposes standard stdio JSON-RPC MCP endpoints (including crash log analysis, batch mod updates, run lifecycle control, and screenshot inspection) and clean JSON CLI subcommands, enabling LLM agents to autonomously verify mod builds, inspect crashes, and capture visual proof.
+- 🤖 **Non-Blocking Multimodal AI / MCP Server (`deming mcp`)**  
+  Built from the ground up for agentic workflows. Concurrent stdio JSON-RPC 2.0 MCP server with auto-generated `schemars` tool schemas, non-blocking background runs (`submit_test_run` + `wait_for_run` + `list_active_runs`), multimodal `image/png` screenshots, live server stdin commands (`send_server_command`), run regression diffs (`compare_runs`), cross-instance log search, MCP Resources (`deming://`), and MCP Prompts.
+
+- 🔀 **Bulk Matrix Fan-Out & Automated Mod Bisector**  
+  Declaratively expand `mc_versions × loaders × mod_sets × replicas` via `matrix` in `TestJobSpec`, backed by a two-phase prepare → execute pipeline, Windows `DWMWA_CLOAK` window cloaking (`--cloak`), flake retries, `fail_fast`, server-only jobs, and automated `O(log N)` parallel mod-conflict bisection (`deming bisect` / `bisect_mod_conflict`).
+
+- 🔄 **Built-In GitHub Self-Updater (Releases + Fetch & Build)**  
+  Check for new GitHub releases or branch commits (`deming update check`), install prebuilt releases (`deming update install`), or fetch the latest source from GitHub and run `cargo build --workspace --release` with Windows-safe atomic binary swap (`deming update build` or one-click in the GUI).
 
 - 📦 **Manifest-Driven Package Management (`deming.toml` & `deming.lock`)**  
   Declaratively define mod dependencies with `deming.toml` and pin exact mod versions, download URLs, and SHA-256 hashes via `deming.lock`. Perform Modrinth searches (`deming search`), add dependencies (`deming add`), and run syncs with dry-run verification (`deming sync --dry-run`).
@@ -57,8 +63,8 @@ Named in honor of W. Edwards Deming and the continuous improvement philosophy (P
 - 🗃️ **Structured Run Archiving & Retention**  
   Every test run is isolated into a structured directory with `manifest.json`, stdout/stderr logs, screenshots, JUnit/GameTest XML reports, and rule evaluation outcomes. Automatic retention policies handle pruning and `.zip` archiving.
 
-- 🖥️ **Obsidian-Themed Native GUI**  
-  A dark obsidian (`#181A20`) desktop application built with `eframe`/`egui` featuring an emergency abort dashboard, visual test builder, searchable log inspection, screenshot gallery, and live IPC syncing with CLI/MCP tasks.
+- 🖥️ **ModsUndBots / Liskov Terminal GUI (4 Theme Presets)**  
+  Sharp 0px-radius terminal desktop interface built with `eframe`/`egui` featuring 4 live-switchable presets (**Synth Terminal**, **Gruvbox Pixel**, **Tokyo Night**, **Drafting Paper**), 16×16 dot-grid backdrop, pixel-segmented slot/RAM bars, `Ctrl+P` Command Palette, AI / MCP Hub, emergency **ABORT ALL** kill switch, and built-in GitHub self-updater.
 
 ---
 
@@ -189,27 +195,43 @@ deming run submit job.json --cloak
 Example `job.json`:
 ```json
 {
-  "name": "fabric-1.20.4-smoke-test",
-  "timeout_seconds": 180,
+  "name": "fabric-1.21.4-smoke-test",
+  "timeout_secs": 180,
+  "cloak_windows": true,
+  "fail_fast": false,
   "instances": [
     {
-      "name": "client-1",
-      "minecraft_version": "1.20.4",
-      "mod_loader": "Fabric",
+      "id": "client-1",
+      "mc_version": "1.21.4",
+      "loader": "fabric",
       "loader_version": null,
       "ram_mb": 4096,
       "cpu_cores": 4,
-      "account": { "type": "Offline", "username": "DevTester" },
+      "account": { "offline": { "username": "DevTester" } },
       "mods": [
-        { "type": "LocalPath", "path": "./build/libs/my-mod-1.0.0.jar" }
+        { "local_path": "./build/libs/my-mod-1.0.0.jar" }
       ],
-      "completion_rule": {
-        "type": "LogPattern",
-        "pattern": "Done \\(.*s\\)! For help, type \"help\""
+      "test_rule": {
+        "log_pattern": {
+          "success_regex": "Sound engine started",
+          "failure_regex": "FATAL|MixinApplyError"
+        }
       }
     }
   ]
 }
+```
+
+#### Self-Update from GitHub
+```bash
+# Check latest GitHub release & main branch commit
+deming update check
+
+# Download & atomically swap latest prebuilt GitHub release
+deming update install
+
+# Fetch latest source from GitHub, build --release, and swap binaries
+deming update build --git-ref main
 ```
 
 #### Query Run Status & Inspect Logs

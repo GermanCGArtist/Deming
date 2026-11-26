@@ -14,9 +14,10 @@ use deming_runner::AbortHandle;
 use serde_json::json;
 
 use super::args::{
-    AccountAction, AccountCommand, AddArgs, Cli, Commands, ConfigAction, ConfigCommand,
-    ConfigSetArgs, RunAction, RunCommand, SearchArgs, SyncArgs,
+    AccountAction, AccountCommand, AddArgs, BisectArgs, Cli, Commands, ConfigAction, ConfigCommand,
+    ConfigSetArgs, RunAction, RunCommand, SearchArgs, SyncArgs, UpdateAction, UpdateCommand,
 };
+use crate::bisect::{run_bisect, BisectConfig};
 use crate::mcp;
 use crate::orchestrator::{
     default_config_path, execute_job_with_ipc_options, JobExecutionOptions, DEFAULT_MSA_CLIENT_ID,
@@ -69,6 +70,8 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Search(args) => handle_search(args, &config, cli.json).await?,
         Commands::Add(args) => handle_add(args, cli.json)?,
         Commands::Sync(args) => handle_sync(args, &config, cli.json).await?,
+        Commands::Bisect(args) => handle_bisect(args, &config, cli.json).await?,
+        Commands::Update(cmd) => handle_update(cmd, &config, cli.json).await?,
         Commands::Mcp => unreachable!(),
     }
 
@@ -193,11 +196,18 @@ async fn handle_run(cmd: RunCommand, config: &DemingConfig, json_out: bool) -> R
     let reader = RunArchiveReader::new(config.runs_dir());
 
     match cmd.action {
-        RunAction::Submit { job_file, run_id } => {
+        RunAction::Submit {
+            job_file,
+            run_id,
+            cloak,
+        } => {
             let raw = std::fs::read_to_string(&job_file)
                 .with_context(|| format!("failed to read job file {}", job_file.display()))?;
-            let job: TestJobSpec = serde_json::from_str(&raw)
+            let mut job: TestJobSpec = serde_json::from_str(&raw)
                 .with_context(|| format!("invalid TestJobSpec JSON in {}", job_file.display()))?;
+            if cloak {
+                job.cloak_windows = true;
+            }
 
             let abort = Arc::new(AbortHandle::new());
             let abort_for_sig = Arc::clone(&abort);
@@ -442,6 +452,112 @@ async fn handle_sync(args: SyncArgs, config: &DemingConfig, json_out: bool) -> R
             plan.removed.len(),
             plan.unchanged.len()
         );
+    }
+    Ok(())
+}
+
+async fn handle_bisect(args: BisectArgs, config: &DemingConfig, json_out: bool) -> Result<()> {
+    let mods_dir = if args.mods_dir.join("mods").is_dir() {
+        args.mods_dir.join("mods")
+    } else {
+        args.mods_dir
+    };
+    let bisect_cfg = BisectConfig {
+        mc_version: args.mc_version,
+        loader: args.loader.into(),
+        mods_dir,
+        success_regex: args.success_regex,
+        failure_regex: Some(args.failure_regex),
+        timeout_secs: args.timeout_secs,
+        cloak: args.cloak,
+        dry_run: args.dry_run,
+    };
+    let res = run_bisect(config, &bisect_cfg).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!("{}", res.notes);
+        if !res.culprit_mods.is_empty() {
+            println!("Culprit mod(s): {}", res.culprit_mods.join(", "));
+        }
+    }
+    Ok(())
+}
+
+async fn handle_update(cmd: UpdateCommand, config: &DemingConfig, json_out: bool) -> Result<()> {
+    let token = config
+        .github_token
+        .clone()
+        .or_else(|| std::env::var("DEMING_GITHUB_TOKEN").ok());
+
+    match cmd.action {
+        UpdateAction::Check { branch } => {
+            let check = deming_fetch::check_for_updates(token.as_deref(), Some(&branch)).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&check)?);
+            } else {
+                println!("Current version: {}", check.current_version);
+                if let Some(rel) = &check.latest_release_version {
+                    println!(
+                        "Latest release:  {} (update_available={})",
+                        rel, check.release_update_available
+                    );
+                } else {
+                    println!("Latest release:  none published yet");
+                }
+                if let Some(sha) = &check.latest_commit_sha {
+                    println!(
+                        "Branch '{}': {} ({})",
+                        check.branch,
+                        sha,
+                        check.latest_commit_message.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        UpdateAction::Install => {
+            let check = deming_fetch::check_for_updates(token.as_deref(), None).await?;
+            let prog: deming_fetch::ProgressCallback = Arc::new(|done, total, msg| {
+                eprintln!("[update {done}/{total}] {msg}");
+            });
+            let res =
+                deming_fetch::download_and_install_release(&check, token.as_deref(), Some(&prog))
+                    .await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Installed Deming {} ({} binary/binaries updated).",
+                    res.new_version,
+                    res.updated_binaries.len()
+                );
+            }
+        }
+        UpdateAction::Build { git_ref, repo_dir } => {
+            let target_repo = repo_dir
+                .or_else(|| config.source_repo_dir.clone())
+                .unwrap_or_else(|| config.workspace_dir.join("src").join("deming"));
+            let prog: deming_fetch::ProgressCallback = Arc::new(|done, total, msg| {
+                eprintln!("[build {done}/{total}] {msg}");
+            });
+            let res = deming_fetch::fetch_and_build_from_github(
+                &target_repo,
+                Some(&git_ref),
+                token.as_deref(),
+                Some(&prog),
+            )
+            .await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Built and installed Deming {} from {} ({} binary/binaries swapped).",
+                    res.new_version,
+                    target_repo.display(),
+                    res.updated_binaries.len()
+                );
+            }
+        }
     }
     Ok(())
 }

@@ -135,6 +135,16 @@ pub struct InstanceResult {
     /// Paths to screenshots captured for this instance.
     #[serde(default)]
     pub screenshots: Vec<PathBuf>,
+    /// Elapsed wall-clock duration in milliseconds from spawn to completion.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// Number of execution attempts (1 for no retries, >1 when retried).
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
+}
+
+fn default_attempts() -> u32 {
+    1
 }
 
 /// Persisted manifest describing a test run, its specification, and its results.

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use deming_auth::{DeviceCodePrompt, MsaSession};
 use deming_core::{DemingLockfile, ModsManifest, RunEvent, RunManifest, TestJobSpec};
-use deming_fetch::SyncPlan;
+use deming_fetch::{InstalledUpdateResult, ProgressCallback, SyncPlan, UpdateCheckResult};
 use deming_ipc::IpcBroadcaster;
 use deming_runner::AbortHandle;
 use tokio::runtime::Runtime;
@@ -88,6 +88,9 @@ pub enum BridgeMessage {
         dry_run: bool,
         result: Result<SyncPlan, String>,
     },
+    UpdateChecked(Result<UpdateCheckResult, String>),
+    UpdateProgress(String),
+    UpdateInstalled(Result<InstalledUpdateResult, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +153,78 @@ impl GuiBridge {
             out.push(msg);
         }
         out
+    }
+
+    /// Checks GitHub for newer releases and branch commits.
+    pub fn check_for_updates(&self, github_token: Option<String>, branch: String) {
+        let tx = self.ui_tx.clone();
+        let ctx = Arc::clone(&self.egui_ctx);
+        self.runtime.spawn(async move {
+            let res = deming_fetch::check_for_updates(github_token.as_deref(), Some(&branch))
+                .await
+                .map_err(|e| e.to_string());
+            emit_ui(&tx, &ctx, BridgeMessage::UpdateChecked(res));
+        });
+    }
+
+    /// Downloads and installs a prebuilt GitHub Release binary.
+    pub fn install_release_update(
+        &self,
+        check: UpdateCheckResult,
+        github_token: Option<String>,
+    ) {
+        let tx = self.ui_tx.clone();
+        let ctx = Arc::clone(&self.egui_ctx);
+        self.runtime.spawn(async move {
+            let tx_prog = tx.clone();
+            let ctx_prog = Arc::clone(&ctx);
+            let cb: ProgressCallback = Arc::new(move |done, total, msg| {
+                emit_ui(
+                    &tx_prog,
+                    &ctx_prog,
+                    BridgeMessage::UpdateProgress(format!("[{done}/{total}] {msg}")),
+                );
+            });
+            let res = deming_fetch::download_and_install_release(
+                &check,
+                github_token.as_deref(),
+                Some(&cb),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            emit_ui(&tx, &ctx, BridgeMessage::UpdateInstalled(res));
+        });
+    }
+
+    /// Fetches the latest Deming source from GitHub, builds `--workspace --release`, and swaps binaries.
+    pub fn fetch_and_build_update(
+        &self,
+        repo_dir: PathBuf,
+        git_ref: String,
+        github_token: Option<String>,
+    ) {
+        let tx = self.ui_tx.clone();
+        let ctx = Arc::clone(&self.egui_ctx);
+        self.runtime.spawn(async move {
+            let tx_prog = tx.clone();
+            let ctx_prog = Arc::clone(&ctx);
+            let cb: ProgressCallback = Arc::new(move |done, total, msg| {
+                emit_ui(
+                    &tx_prog,
+                    &ctx_prog,
+                    BridgeMessage::UpdateProgress(format!("[{done}/{total}] {msg}")),
+                );
+            });
+            let res = deming_fetch::fetch_and_build_from_github(
+                &repo_dir,
+                Some(&git_ref),
+                github_token.as_deref(),
+                Some(&cb),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            emit_ui(&tx, &ctx, BridgeMessage::UpdateInstalled(res));
+        });
     }
 }
 

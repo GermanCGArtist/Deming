@@ -118,6 +118,49 @@ pub fn find_windows_for_pid(_pid: u32) -> Vec<isize> {
     Vec::new()
 }
 
+/// Cloaks all visible top-level windows belonging to `pid` on Windows using `DwmSetWindowAttribute`
+/// (`DWMWA_CLOAK = 13`) so bulk Minecraft instances do not clutter the desktop or steal focus
+/// while remaining capturable via `PrintWindow`. Returns the number of cloaked windows.
+#[cfg(windows)]
+pub fn cloak_windows_for_pid(pid: u32) -> usize {
+    use windows_sys::Win32::Foundation::HWND;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dwattribute: u32,
+            pvattribute: *const std::ffi::c_void,
+            cbattribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_CLOAK: u32 = 13;
+
+    let windows = find_windows_for_pid(pid);
+    let cloak_val: i32 = 1;
+    let mut cloaked = 0usize;
+    for hwnd_raw in windows {
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd_raw as HWND,
+                DWMWA_CLOAK,
+                (&raw const cloak_val).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if hr == 0 {
+            cloaked += 1;
+        }
+    }
+    cloaked
+}
+
+/// Non-Windows stub for window cloaking.
+#[cfg(not(windows))]
+pub fn cloak_windows_for_pid(_pid: u32) -> usize {
+    0
+}
+
 /// Captures the largest visible window belonging to `pid` and saves it as a PNG at `output_path`.
 #[cfg(windows)]
 pub fn capture_pid_to_png(pid: u32, output_path: &Path) -> Result<PathBuf> {

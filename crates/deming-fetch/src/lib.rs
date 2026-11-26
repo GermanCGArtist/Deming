@@ -9,6 +9,7 @@ pub mod modpack;
 pub mod modrinth;
 pub mod mojang;
 pub mod sync;
+pub mod updater;
 mod util;
 
 /// Optional callback invoked as downloads/extractions progress: `(completed, total, message)`.
@@ -47,4 +48,10 @@ pub use mojang::{
     ResolvedVanilla, VersionJson, VersionManifest,
 };
 pub use sync::{sync_instance_mods, SyncDiff, SyncPlan};
+pub use updater::{
+    check_for_updates, cleanup_old_update_files, download_and_install_release,
+    fetch_and_build_from_github, is_newer_version, parse_semver, spawn_updated_relaunch,
+    InstalledUpdateResult, UpdateCheckResult, CURRENT_VERSION, GITHUB_OWNER, GITHUB_REPO,
+    GITHUB_REPO_URL,
+};
 pub use util::{blob_sha256_path, link_or_copy};

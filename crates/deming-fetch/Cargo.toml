@@ -1,9 +1,9 @@
 [package]
 name = "deming-fetch"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Minecraft artifact, mod loader, Java runtime, and Modrinth mod fetcher for Deming."
+description = "Minecraft artifact, mod loader, Java runtime, Modrinth mod fetcher, and GitHub updater for Deming."
 
 [dependencies]
 deming-core = { path = "../deming-core" }

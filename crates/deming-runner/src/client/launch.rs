@@ -112,6 +112,22 @@ pub async fn run_client(
         cb(p);
     }
 
+    // Optional Windows DWM window cloaking watcher for headless bulk runs.
+    let cloak_task = if config.spec.cloak {
+        pid.map(|target_pid| {
+            tokio::spawn(async move {
+                for _ in 0..40 {
+                    if crate::screenshot::cloak_windows_for_pid(target_pid) > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+        })
+    } else {
+        None
+    };
+
     emit_state(
         &events,
         config.run_id,
@@ -191,6 +207,11 @@ pub async fn run_client(
                 exit_code = status?.code();
             }
             _ = &mut early_fut => {
+                if config.spec.screenshot_on_ready {
+                    if let Some(p) = pid {
+                        let _ = crate::screenshot::capture_instance_screenshot(p, &instance_dir, Some("ready"));
+                    }
+                }
                 let _ = job.terminate_all();
                 let _ = child.wait().await;
             }
@@ -201,6 +222,11 @@ pub async fn run_client(
             }
             _ = &mut sleep => {
                 timed_out = true;
+                if config.spec.screenshot_on_failure {
+                    if let Some(p) = pid {
+                        let _ = crate::screenshot::capture_instance_screenshot(p, &instance_dir, Some("timeout"));
+                    }
+                }
                 let _ = job.terminate_all();
                 let _ = child.wait().await;
             }
@@ -211,6 +237,11 @@ pub async fn run_client(
                 exit_code = status?.code();
             }
             _ = &mut early_fut => {
+                if config.spec.screenshot_on_ready {
+                    if let Some(p) = pid {
+                        let _ = crate::screenshot::capture_instance_screenshot(p, &instance_dir, Some("ready"));
+                    }
+                }
                 let _ = job.terminate_all();
                 let _ = child.wait().await;
             }
@@ -220,6 +251,10 @@ pub async fn run_client(
                 let _ = child.wait().await;
             }
         }
+    }
+
+    if let Some(t) = cloak_task {
+        t.abort();
     }
 
     for task in reader_tasks {

@@ -61,6 +61,10 @@ pub struct SettingsDraft {
     pub auto_prune: bool,
     pub curseforge_api_key: String,
     pub show_cf_api_key: bool,
+    pub theme_preset: String,
+    pub github_token: String,
+    pub show_github_token: bool,
+    pub source_repo_dir: String,
 }
 
 impl SettingsDraft {
@@ -77,6 +81,14 @@ impl SettingsDraft {
             auto_prune: cfg.retention.auto_prune,
             curseforge_api_key: cfg.curseforge_api_key.clone().unwrap_or_default(),
             show_cf_api_key: false,
+            theme_preset: cfg.theme_preset.clone(),
+            github_token: cfg.github_token.clone().unwrap_or_default(),
+            show_github_token: false,
+            source_repo_dir: cfg
+                .source_repo_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
         }
     }
 
@@ -101,6 +113,8 @@ impl SettingsDraft {
         }
 
         let cf_key = self.curseforge_api_key.trim();
+        let gh_tok = self.github_token.trim();
+        let src_dir = self.source_repo_dir.trim();
 
         Ok(DemingConfig {
             workspace_dir: PathBuf::from(ws),
@@ -120,6 +134,21 @@ impl SettingsDraft {
                 None
             } else {
                 Some(cf_key.to_string())
+            },
+            theme_preset: if self.theme_preset.trim().is_empty() {
+                "synth_terminal".to_string()
+            } else {
+                self.theme_preset.clone()
+            },
+            github_token: if gh_tok.is_empty() {
+                None
+            } else {
+                Some(gh_tok.to_string())
+            },
+            source_repo_dir: if src_dir.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(src_dir))
             },
         })
     }

@@ -205,6 +205,7 @@ mod tests {
             global_limits: GlobalResourceLimits::default(),
             retention: RetentionPolicy::default(),
             curseforge_api_key: None,
+            ..DemingConfig::default()
         }
     }
 

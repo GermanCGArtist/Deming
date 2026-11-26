@@ -11,5 +11,6 @@ pub use error::{DemingError, Result};
 pub use events::{InstanceResult, InstanceState, RunEvent, RunManifest, RunStatus};
 pub use lockfile::{DemingLockfile, LockedMod, ModsManifest, LOCKFILE_SCHEMA_VERSION};
 pub use spec::{
-    AccountRef, InstanceSpec, ModLoader, ModSource, ServerSpec, TestCompletionRule, TestJobSpec,
+    AccountRef, InstanceSpec, MatrixSpec, ModLoader, ModSource, ServerSpec, TestCompletionRule,
+    TestJobSpec,
 };

@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Supported Minecraft mod loaders.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ModLoader {
     Vanilla,
@@ -16,8 +17,32 @@ pub enum ModLoader {
     Quilt,
 }
 
+impl ModLoader {
+    /// Short 2-letter monogram for compact terminal badges (`Vn`, `Fb`, `Nf`, `Fg`, `Qt`).
+    pub const fn monogram(self) -> &'static str {
+        match self {
+            Self::Vanilla => "Vn",
+            Self::Fabric => "Fb",
+            Self::NeoForge => "Nf",
+            Self::Forge => "Fg",
+            Self::Quilt => "Qt",
+        }
+    }
+
+    /// Lowercase slug identifier.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Vanilla => "vanilla",
+            Self::Fabric => "fabric",
+            Self::NeoForge => "neoforge",
+            Self::Forge => "forge",
+            Self::Quilt => "quilt",
+        }
+    }
+}
+
 /// Source from which a mod artifact is resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ModSource {
     /// Local `.jar` file on disk.
@@ -30,7 +55,7 @@ pub enum ModSource {
 }
 
 /// Account reference used to launch a Minecraft client instance.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountRef {
     /// Offline/development account with an arbitrary username.
@@ -40,7 +65,7 @@ pub enum AccountRef {
 }
 
 /// Rule describing how an instance's test outcome is evaluated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TestCompletionRule {
     /// Passes if the process exits with code `0`.
@@ -57,7 +82,7 @@ pub enum TestCompletionRule {
 }
 
 /// Specification for a single Minecraft client instance in a test job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InstanceSpec {
     /// Unique identifier for this instance within the job.
     pub id: String,
@@ -90,10 +115,70 @@ pub struct InstanceSpec {
     pub game_args: Vec<String>,
     /// Rule used to determine whether this instance passed or failed.
     pub test_rule: TestCompletionRule,
+    /// Cloak/hide the Minecraft window on Windows while preserving `PrintWindow` capture.
+    #[serde(default)]
+    pub cloak: bool,
+    /// Number of automatic retry attempts on failure/flake (`0` = no retries).
+    #[serde(default)]
+    pub retries: u32,
+    /// Automatically capture an HWND screenshot if the instance fails or times out.
+    #[serde(default)]
+    pub screenshot_on_failure: bool,
+    /// Automatically capture an HWND screenshot when the completion rule matches.
+    #[serde(default)]
+    pub screenshot_on_ready: bool,
+}
+
+/// Declarative bulk matrix specification that expands into concrete [`InstanceSpec`] entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MatrixSpec {
+    /// Minecraft versions to test (Cartesian product with `loaders` and `mod_sets`).
+    pub mc_versions: Vec<String>,
+    /// Mod loaders to test.
+    pub loaders: Vec<ModLoader>,
+    /// Optional list of mod sets; if empty, a single empty mod set is used.
+    #[serde(default)]
+    pub mod_sets: Vec<Vec<ModSource>>,
+    /// Number of replica clients per matrix cell (defaults to `1`).
+    #[serde(default = "default_replicas")]
+    pub replicas: usize,
+    /// Username template for generated offline accounts; `{index}` is replaced with 1-based index.
+    #[serde(default)]
+    pub username_template: Option<String>,
+    /// Optional RAM limit per generated instance.
+    #[serde(default)]
+    pub ram_mb: Option<u64>,
+    /// Optional CPU core limit per generated instance.
+    #[serde(default)]
+    pub cpu_cores: Option<usize>,
+    /// Additional JVM arguments applied to every generated instance.
+    #[serde(default)]
+    pub jvm_args: Vec<String>,
+    /// Additional game arguments applied to every generated instance.
+    #[serde(default)]
+    pub game_args: Vec<String>,
+    /// Completion rule applied to every generated instance.
+    pub test_rule: TestCompletionRule,
+    /// Cloak generated instance windows on Windows.
+    #[serde(default)]
+    pub cloak: bool,
+    /// Retry attempts per generated instance.
+    #[serde(default)]
+    pub retries: u32,
+    /// Capture screenshot on failure for generated instances.
+    #[serde(default)]
+    pub screenshot_on_failure: bool,
+    /// Capture screenshot on rule match for generated instances.
+    #[serde(default)]
+    pub screenshot_on_ready: bool,
+}
+
+fn default_replicas() -> usize {
+    1
 }
 
 /// Specification for an optional dedicated server launched alongside client instances.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ServerSpec {
     /// Target Minecraft version.
     pub mc_version: String,
@@ -117,19 +202,107 @@ pub struct ServerSpec {
     pub auto_connect_clients: bool,
     /// Optional RAM limit in MiB for the server JVM.
     pub ram_mb: Option<u64>,
+    /// Console commands automatically sent to server stdin once `ready_pattern` matches.
+    #[serde(default)]
+    pub on_ready_commands: Vec<String>,
+    /// Optional completion rule evaluated against server logs (enables server-only test jobs).
+    #[serde(default)]
+    pub test_rule: Option<TestCompletionRule>,
 }
 
 /// Top-level specification for a multi-instance (and optional server) test job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TestJobSpec {
     /// Human-readable name of the test job.
     pub name: String,
     /// Client instances to run as part of this job.
+    #[serde(default)]
     pub instances: Vec<InstanceSpec>,
+    /// Optional declarative matrix that expands into additional client instances.
+    #[serde(default)]
+    pub matrix: Option<MatrixSpec>,
     /// Optional dedicated server to start before connecting clients.
+    #[serde(default)]
     pub server: Option<ServerSpec>,
     /// Overall job timeout in seconds.
     pub timeout_secs: u64,
+    /// If `true`, abort remaining instances as soon as any instance fails.
+    #[serde(default)]
+    pub fail_fast: bool,
+    /// If `true`, cloak all client windows on Windows during execution.
+    #[serde(default)]
+    pub cloak_windows: bool,
+}
+
+impl TestJobSpec {
+    /// Returns a cloned [`TestJobSpec`] with `matrix` expanded into `instances`
+    /// and job-level `cloak_windows` propagated to all instances.
+    pub fn expanded(&self) -> Self {
+        let mut out = self.clone();
+        if let Some(ref matrix) = self.matrix {
+            let mod_sets: Vec<Vec<ModSource>> = if matrix.mod_sets.is_empty() {
+                vec![Vec::new()]
+            } else {
+                matrix.mod_sets.clone()
+            };
+            let replicas = matrix.replicas.max(1);
+            let tmpl = matrix
+                .username_template
+                .as_deref()
+                .unwrap_or("Bot_{index}");
+            let mut global_idx = out.instances.len();
+            for mc_ver in &matrix.mc_versions {
+                let ver_tag = mc_ver.replace('.', "");
+                for &loader in &matrix.loaders {
+                    for (set_idx, mods) in mod_sets.iter().enumerate() {
+                        for rep in 1..=replicas {
+                            global_idx += 1;
+                            let id = if mod_sets.len() > 1 {
+                                format!("{}-{}-m{}-c{}", loader.monogram().to_ascii_lowercase(), ver_tag, set_idx + 1, rep)
+                            } else {
+                                format!("{}-{}-c{}", loader.monogram().to_ascii_lowercase(), ver_tag, rep)
+                            };
+                            let raw_user = tmpl.replace("{index}", &global_idx.to_string());
+                            let username: String = raw_user
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .take(16)
+                                .collect();
+                            let username = if username.is_empty() {
+                                format!("Bot_{global_idx}")
+                            } else {
+                                username
+                            };
+                            out.instances.push(InstanceSpec {
+                                id,
+                                mc_version: mc_ver.clone(),
+                                loader,
+                                loader_version: None,
+                                mods: mods.clone(),
+                                account: AccountRef::Offline { username },
+                                ram_mb: matrix.ram_mb,
+                                cpu_cores: matrix.cpu_cores,
+                                game_dir: None,
+                                jvm_args: matrix.jvm_args.clone(),
+                                game_args: matrix.game_args.clone(),
+                                test_rule: matrix.test_rule.clone(),
+                                cloak: matrix.cloak || self.cloak_windows,
+                                retries: matrix.retries,
+                                screenshot_on_failure: matrix.screenshot_on_failure,
+                                screenshot_on_ready: matrix.screenshot_on_ready,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if self.cloak_windows {
+            for inst in &mut out.instances {
+                inst.cloak = true;
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +348,10 @@ mod tests {
                             report_path_glob: "reports/*.xml".to_string(),
                         },
                     ]),
+                    cloak: true,
+                    retries: 1,
+                    screenshot_on_failure: true,
+                    screenshot_on_ready: false,
                 },
                 InstanceSpec {
                     id: "client-2".to_string(),
@@ -189,11 +366,16 @@ mod tests {
                     ram_mb: None,
                     cpu_cores: None,
                     jvm_args: vec![],
-                game_dir: None,
+                    game_dir: None,
                     game_args: vec![],
                     test_rule: TestCompletionRule::ExitCodeZero,
+                    cloak: false,
+                    retries: 0,
+                    screenshot_on_failure: false,
+                    screenshot_on_ready: false,
                 },
             ],
+            matrix: None,
             server: Some(ServerSpec {
                 mc_version: "1.21.4".to_string(),
                 loader: ModLoader::Fabric,
@@ -205,12 +387,55 @@ mod tests {
                 ready_pattern: r"Done \([0-9.]+s\)! For help, type".to_string(),
                 auto_connect_clients: true,
                 ram_mb: Some(4096),
+                on_ready_commands: vec!["/tps".to_string()],
+                test_rule: None,
             }),
             timeout_secs: 300,
+            fail_fast: false,
+            cloak_windows: false,
         };
 
         let json = serde_json::to_string_pretty(&spec).unwrap();
         let parsed: TestJobSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, spec);
+    }
+
+    #[test]
+    fn matrix_expansion_generates_cartesian_instances() {
+        let spec = TestJobSpec {
+            name: "bulk-matrix".to_string(),
+            instances: vec![],
+            matrix: Some(MatrixSpec {
+                mc_versions: vec!["1.21.4".to_string(), "1.21.1".to_string()],
+                loaders: vec![ModLoader::Fabric, ModLoader::NeoForge],
+                mod_sets: vec![],
+                replicas: 2,
+                username_template: Some("Bot_{index}".to_string()),
+                ram_mb: Some(2048),
+                cpu_cores: Some(2),
+                jvm_args: vec![],
+                game_args: vec![],
+                test_rule: TestCompletionRule::ExitCodeZero,
+                cloak: true,
+                retries: 1,
+                screenshot_on_failure: true,
+                screenshot_on_ready: false,
+            }),
+            server: None,
+            timeout_secs: 180,
+            fail_fast: true,
+            cloak_windows: true,
+        };
+
+        let expanded = spec.expanded();
+        assert_eq!(expanded.instances.len(), 8);
+        assert!(expanded.instances.iter().all(|i| i.cloak && i.retries == 1));
+        assert_eq!(expanded.instances[0].id, "fb-1214-c1");
+        assert_eq!(
+            expanded.instances[0].account,
+            AccountRef::Offline {
+                username: "Bot_1".to_string()
+            }
+        );
     }
 }

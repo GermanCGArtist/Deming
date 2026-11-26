@@ -85,6 +85,19 @@ pub struct DemingConfig {
     /// Optional CurseForge API key for resolving CurseForge-hosted mods/modpacks.
     #[serde(default)]
     pub curseforge_api_key: Option<String>,
+    /// Active UI theme preset ID (`synth_terminal`, `gruvbox_pixel`, `tokyo_night`, `drafting_paper`).
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String,
+    /// Optional GitHub Personal Access Token for private release/update checks.
+    #[serde(default)]
+    pub github_token: Option<String>,
+    /// Optional local git repository directory used by `deming update build` to fetch & build updates.
+    #[serde(default)]
+    pub source_repo_dir: Option<PathBuf>,
+}
+
+fn default_theme_preset() -> String {
+    "synth_terminal".to_string()
 }
 
 impl Default for DemingConfig {
@@ -95,6 +108,9 @@ impl Default for DemingConfig {
             global_limits: GlobalResourceLimits::default(),
             retention: RetentionPolicy::default(),
             curseforge_api_key: None,
+            theme_preset: default_theme_preset(),
+            github_token: None,
+            source_repo_dir: None,
         }
     }
 }
@@ -192,6 +208,9 @@ mod tests {
                 auto_prune: false,
             },
             curseforge_api_key: Some("cf-test-key".to_string()),
+            theme_preset: "tokyo_night".to_string(),
+            github_token: Some("ghp_test".to_string()),
+            source_repo_dir: Some(temp_dir.join("src")),
         };
 
         custom.save(&config_path).unwrap();
