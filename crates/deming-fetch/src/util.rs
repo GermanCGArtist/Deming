@@ -53,6 +53,67 @@ pub async fn fetch_json<T: serde::de::DeserializeOwned>(
         .map_err(|e| DemingError::Network(format!("failed to decode JSON from {url}: {e}")))
 }
 
+/// Reads JSON from a durable cache, fetching and atomically storing it only when the cache is absent.
+/// The caller chooses a cache path tied to an immutable/versioned resource. Network failures are
+/// returned directly; this function does not retry or fall back to stale data.
+pub async fn fetch_json_cached<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    cache_path: &Path,
+) -> Result<T> {
+    let lock = dest_lock(cache_path);
+    let _guard = lock.lock().await;
+
+    match tokio::fs::read(cache_path).await {
+        Ok(bytes) => {
+            return serde_json::from_slice(&bytes).map_err(|e| {
+                DemingError::Network(format!(
+                    "failed to decode cached JSON from {}: {e}",
+                    cache_path.display()
+                ))
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| DemingError::Network(format!("GET {url} failed: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(DemingError::Network(format!(
+            "GET {url} returned HTTP {status}"
+        )));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| DemingError::Network(format!("failed reading JSON body from {url}: {e}")))?;
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|e| DemingError::Network(format!("failed to decode JSON from {url}: {e}")))?;
+
+    if let Some(parent) = cache_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let tmp_path = temp_part_path(cache_path);
+    let write_result = async {
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp_path, cache_path).await
+    }
+    .await;
+    if let Err(e) = write_result {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        tracing::warn!(path = %cache_path.display(), error = %e, "Could not persist JSON cache entry");
+    }
+    Ok(value)
+}
+
 /// Computes the lowercase hex SHA-1 digest of a file on disk.
 pub fn compute_sha1(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path)?;
@@ -307,6 +368,7 @@ pub async fn store_blob_sha256(cache_dir: &Path, src_path: &Path, sha256: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
 
     #[test]
     fn maven_coord_conversion() {
@@ -387,5 +449,108 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct CachedFixture {
+        value: String,
+    }
+
+    #[tokio::test]
+    async fn cached_json_is_persisted_and_used_without_another_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let body = br#"{"value":"fabric-profile"}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "deming-fetch-json-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = root.join("profile.json");
+        let client = build_http_client().unwrap();
+        let online_url = format!("http://{addr}/profile/json");
+        let expected = CachedFixture {
+            value: "fabric-profile".into(),
+        };
+
+        let first = fetch_json_cached::<CachedFixture>(&client, &online_url, &cache)
+            .await
+            .unwrap();
+        assert_eq!(first, expected);
+        server.await.unwrap();
+
+        let cached =
+            fetch_json_cached::<CachedFixture>(&client, "http://127.0.0.1:1/unreachable", &cache)
+                .await
+                .unwrap();
+        assert_eq!(cached, expected);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(&cache).unwrap(),
+            br#"{"value":"fabric-profile"}"#
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cached_json_does_not_retry_or_cache_failed_responses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "deming-fetch-json-cache-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = root.join("profile.json");
+        let client = build_http_client().unwrap();
+        let url = format!("http://{addr}/profile/json");
+        let error = fetch_json_cached::<CachedFixture>(&client, &url, &cache)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("503"));
+        server.await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(!cache.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

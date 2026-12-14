@@ -4,11 +4,14 @@ use std::path::{Path, PathBuf};
 
 use deming_core::{DemingError, Result};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use super::{build_vanilla_client_profile, LaunchProfile, LoaderSide};
 use crate::java::required_java_version;
 use crate::mojang::MojangClient;
-use crate::util::{build_http_client, download_file, fetch_json, maven_coord_to_path};
+use crate::util::{
+    build_http_client, download_file, fetch_json, fetch_json_cached, maven_coord_to_path,
+};
 use crate::{report_progress, ProgressCallback};
 
 pub const FABRIC_META_BASE: &str = "https://meta.fabricmc.net/v2";
@@ -131,7 +134,12 @@ pub(crate) async fn install_fabric_or_quilt(
             );
             let profile_url =
                 format!("{meta_base}/versions/loader/{mc_version}/{resolved_loader}/profile/json");
-            let profile: FabricProfileJson = fetch_json(&http, &profile_url).await?;
+            let profile: FabricProfileJson = fetch_json_cached(
+                &http,
+                &profile_url,
+                &profile_cache_path(cache_dir, &profile_url),
+            )
+            .await?;
             let loader_libs = download_fabric_libraries(
                 &http,
                 &profile.libraries,
@@ -223,7 +231,12 @@ pub(crate) async fn install_fabric_or_quilt(
                 let profile_url = format!(
                     "{meta_base}/versions/loader/{mc_version}/{resolved_loader}/server/json"
                 );
-                let profile: FabricProfileJson = fetch_json(&http, &profile_url).await?;
+                let profile: FabricProfileJson = fetch_json_cached(
+                    &http,
+                    &profile_url,
+                    &profile_cache_path(cache_dir, &profile_url),
+                )
+                .await?;
                 let loader_libs = download_fabric_libraries(
                     &http,
                     &profile.libraries,
@@ -248,6 +261,14 @@ pub(crate) async fn install_fabric_or_quilt(
             }
         }
     }
+}
+
+fn profile_cache_path(cache_dir: &Path, url: &str) -> PathBuf {
+    let digest = Sha256::digest(url.as_bytes());
+    cache_dir
+        .join("metadata")
+        .join("loader-profiles")
+        .join(format!("{}.json", hex::encode(digest)))
 }
 
 async fn download_fabric_libraries(
