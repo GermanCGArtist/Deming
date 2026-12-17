@@ -29,6 +29,7 @@ fn sample_manifest(run_id: Uuid, job_name: &str, status: RunStatus) -> RunManife
         finished_at: Some(now),
         spec: TestJobSpec {
             name: job_name.to_string(),
+            engines: Vec::new(),
             instances: vec![InstanceSpec {
                 id: "client-1".to_string(),
                 mc_version: "1.21.4".to_string(),
@@ -70,6 +71,7 @@ fn sample_manifest(run_id: Uuid, job_name: &str, status: RunStatus) -> RunManife
         }],
         server_log_path: Some(PathBuf::from("server/latest.log")),
         bundle_path: None,
+        manhattan_report: None,
     }
 }
 
@@ -398,6 +400,107 @@ fn test_retention_policy_respects_auto_prune_false() {
     assert!(runs_after[1].is_compressed);
     assert!(runs_after[2].is_compressed);
     assert!(runs_after[3].is_compressed);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_manhattan_report_persistence_zip_and_backfill() {
+    use deming_core::{EngineMode, EngineSpec, ManhattanRunReport};
+    use std::collections::BTreeMap;
+
+    let temp_dir = create_temp_dir("manhattan-report");
+    let reader = RunArchiveReader::new(&temp_dir);
+
+    // 1. Persisted manhattan-report.json + .md in folder and compressed zip
+    let run1 = Uuid::new_v4();
+    let base_time = Utc::now();
+    let writer1 =
+        RunArchiveWriter::with_timestamp(&temp_dir, run1, base_time - ChronoDuration::minutes(20))
+            .unwrap();
+    let mut m1 = sample_manifest(run1, "manhattan-persisted", RunStatus::Passed);
+    m1.spec.engines.push(EngineSpec {
+        id: "engine_a".into(),
+        workers: vec!["Rust01".into()],
+        require_fleet: true,
+        require_lease: false,
+        mode: Some(EngineMode::Worker),
+        binary_path: None,
+        ram_mb: None,
+        worker_timeout_secs: None,
+        env: BTreeMap::new(),
+    });
+    let (group, _) = deming_core::parse_engine_output(
+        &m1.spec.engines[0],
+        r#"{"event":"ready","worker":"Rust01","chunk":true}
+{"event":"chunk_done","worker":"Rust01","chunkKey":"clear/8,8","accepted":true}
+{"event":"probe_passed","worker":"Rust01","fleet":true,"chunks":1}"#,
+        Some(0),
+        Some(500),
+        None,
+    );
+    let report1 = ManhattanRunReport::from_parts(vec![group], &[]).unwrap();
+    writer1.write_manifest(&m1).unwrap();
+    writer1
+        .write_manhattan_report(&report1, &m1.job_name, m1.status)
+        .unwrap();
+    assert!(writer1.run_dir().join("manhattan-report.json").is_file());
+    assert!(writer1.run_dir().join("manhattan-report.md").is_file());
+
+    let loaded1 = reader.load_manhattan_report(writer1.run_dir()).unwrap().unwrap();
+    assert_eq!(loaded1, report1);
+
+    // 2. Backfill on the fly from archived engine + server logs when report wasn't persisted
+    let run2 = Uuid::new_v4();
+    let mut writer2 = RunArchiveWriter::with_timestamp(&temp_dir, run2, base_time).unwrap();
+    let mut m2 = sample_manifest(run2, "manhattan-backfill", RunStatus::Passed);
+    m2.spec.engines = m1.spec.engines.clone();
+    m2.instances = vec![InstanceResult {
+        instance_id: "engine_a".into(),
+        state: InstanceState::Passed,
+        exit_code: Some(0),
+        passed: true,
+        reason: None,
+        started_at: Some(base_time),
+        finished_at: Some(base_time),
+        log_path: Some(PathBuf::from("instances/engine_a/latest.log")),
+        screenshots: vec![],
+        duration_ms: Some(1200),
+        attempts: 1,
+    }];
+    writer2.write_manifest(&m2).unwrap();
+    writer2
+        .write_instance_log(
+            "engine_a",
+            "latest.log",
+            r#"{"event":"ready","worker":"Rust01","chunk":true}
+{"event":"probe_passed","worker":"Rust01","fleet":true,"chunks":2}"#,
+        )
+        .unwrap();
+    writer2
+        .write_server_log(
+            "latest.log",
+            "FLEET_BENCH_RESULT scenario=rust_clear_4 pass=true ok\n",
+        )
+        .unwrap();
+
+    let backfilled = reader.load_manhattan_report(writer2.run_dir()).unwrap().unwrap();
+    assert_eq!(backfilled.passed_workers, 1);
+    assert_eq!(backfilled.total_chunks_completed, 2);
+    assert_eq!(backfilled.bench_results.len(), 1);
+
+    // 3. Compress run1 into .zip and verify load_manhattan_report works on zip
+    let policy = RetentionPolicy {
+        max_runs: 10,
+        compress_after_runs: 1,
+        auto_prune: false,
+    };
+    apply_retention(&temp_dir, &policy).unwrap();
+    let runs = reader.list_runs().unwrap();
+    let zip_run = runs.iter().find(|r| r.id == Some(run1)).unwrap();
+    assert!(zip_run.is_compressed);
+    let from_zip = reader.load_manhattan_report(&zip_run.path).unwrap().unwrap();
+    assert_eq!(from_zip, report1);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

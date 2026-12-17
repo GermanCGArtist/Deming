@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use deming_core::{RunEvent, RunManifest};
+use deming_core::{ManhattanRunReport, RunEvent, RunManifest, RunStatus};
 use uuid::Uuid;
 
 use crate::error::Result;
@@ -119,6 +119,20 @@ impl RunArchiveWriter {
         let path = self.manifest_path();
         let json = serde_json::to_string_pretty(manifest)?;
         fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// Writes `manhattan-report.json` and `manhattan-report.md` into the run directory.
+    pub fn write_manhattan_report(
+        &self,
+        report: &ManhattanRunReport,
+        job_name: &str,
+        status: RunStatus,
+    ) -> Result<()> {
+        let json_path = self.run_dir.join("manhattan-report.json");
+        let md_path = self.run_dir.join("manhattan-report.md");
+        fs::write(json_path, serde_json::to_string_pretty(report)?)?;
+        fs::write(md_path, report.render_markdown(self.run_id, job_name, status))?;
         Ok(())
     }
 

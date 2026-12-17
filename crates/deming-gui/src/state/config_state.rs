@@ -65,6 +65,7 @@ pub struct SettingsDraft {
     pub github_token: String,
     pub show_github_token: bool,
     pub source_repo_dir: String,
+    pub manhattan_engine_path: String,
 }
 
 impl SettingsDraft {
@@ -86,6 +87,11 @@ impl SettingsDraft {
             show_github_token: false,
             source_repo_dir: cfg
                 .source_repo_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            manhattan_engine_path: cfg
+                .manhattan_engine_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
@@ -115,6 +121,7 @@ impl SettingsDraft {
         let cf_key = self.curseforge_api_key.trim();
         let gh_tok = self.github_token.trim();
         let src_dir = self.source_repo_dir.trim();
+        let manhattan_bin = self.manhattan_engine_path.trim();
 
         Ok(DemingConfig {
             workspace_dir: PathBuf::from(ws),
@@ -149,6 +156,11 @@ impl SettingsDraft {
                 None
             } else {
                 Some(PathBuf::from(src_dir))
+            },
+            manhattan_engine_path: if manhattan_bin.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(manhattan_bin))
             },
         })
     }

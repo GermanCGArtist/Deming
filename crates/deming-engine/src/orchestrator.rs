@@ -1,5 +1,7 @@
 //! End-to-end test job orchestrator shared by CLI, MCP, and GUI.
 
+pub(crate) mod engines;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,8 +12,8 @@ use chrono::Utc;
 use deming_archive::{apply_retention, RunArchiveWriter};
 use deming_auth::AccountStore;
 use deming_core::{
-    DemingConfig, InstanceResult, InstanceSpec, InstanceState, RunEvent, RunManifest, RunStatus,
-    TestJobSpec,
+    DemingConfig, EngineGroupReport, InstanceResult, InstanceSpec, InstanceState,
+    ManhattanRunReport, RunEvent, RunManifest, RunStatus, TestJobSpec,
 };
 use deming_fetch::{
     ensure_java_runtime_with_progress, required_java_version,
@@ -145,6 +147,7 @@ pub async fn execute_job_with_options(
 ) -> Result<RunManifest> {
     let expanded_job = job.expanded();
     let job = &expanded_job;
+    let engine_binaries = engines::validate(config, job)?;
 
     let mut abs_config = config.clone();
     if abs_config.workspace_dir.is_relative() {
@@ -165,8 +168,10 @@ pub async fn execute_job_with_options(
     let initial_instances: Vec<InstanceResult> = job
         .instances
         .iter()
-        .map(|inst| InstanceResult {
-            instance_id: inst.id.clone(),
+        .map(|inst| &inst.id)
+        .chain(job.engines.iter().map(|engine| &engine.id))
+        .map(|id| InstanceResult {
+            instance_id: id.clone(),
             state: InstanceState::Queued,
             exit_code: None,
             passed: false,
@@ -191,6 +196,7 @@ pub async fn execute_job_with_options(
         instances: initial_instances,
         server_log_path: None,
         bundle_path: None,
+        manhattan_report: None,
     };
 
     {
@@ -525,9 +531,49 @@ pub async fn execute_job_with_options(
         manifest.server_log_path = Some(PathBuf::from("server").join("latest.log"));
     }
 
-    // Schedule and run all client instances in parallel.
+    // Schedule and run all client instances and Manhattan Engine groups in parallel.
     let scheduler = Arc::new(ResourceScheduler::from_limits(&config.global_limits));
-    let mut join_set = JoinSet::new();
+    enum TaskOutcome {
+        Client(InstanceResult),
+        Engine(InstanceResult, EngineGroupReport),
+    }
+    let mut join_set: JoinSet<TaskOutcome> = JoinSet::new();
+
+    if !job.engines.is_empty() {
+        let port = connect_target
+            .as_ref()
+            .context("missing local server for Manhattan Engine job")?
+            .1;
+        let instances_root = archive.lock().await.instances_dir();
+        for engine in job.engines.clone() {
+            let binary = engine_binaries
+                .get(&engine.id)
+                .cloned()
+                .context("missing validated Manhattan Engine binary path")?;
+            let root_clone = instances_root.clone();
+            let scheduler_clone = Arc::clone(&scheduler);
+            let abort_clone = Arc::clone(&abort);
+            let tx_clone = event_tx.clone();
+            let on_inst_cb = options.on_instance_registered.clone();
+            let timeout_secs = job.timeout_secs;
+            join_set.spawn(async move {
+                let (res, report) = engines::run(
+                    run_id,
+                    engine,
+                    binary,
+                    port,
+                    root_clone,
+                    timeout_secs,
+                    scheduler_clone,
+                    abort_clone,
+                    tx_clone,
+                    on_inst_cb,
+                )
+                .await;
+                TaskOutcome::Engine(res, report)
+            });
+        }
+    }
 
     for inst in job.instances.clone() {
         let cfg_clone = config.clone();
@@ -543,31 +589,42 @@ pub async fn execute_job_with_options(
         let pids_clone = Arc::clone(&live_pids);
 
         join_set.spawn(async move {
-            run_single_instance(
-                run_id,
-                &cfg_clone,
-                inst,
-                timeout_secs,
-                connect_clone,
-                abort_clone,
-                scheduler_clone,
-                archive_clone,
-                event_tx_clone,
-                modrinth_clone,
-                store_clone,
-                on_inst_cb,
-                pids_clone,
+            TaskOutcome::Client(
+                run_single_instance(
+                    run_id,
+                    &cfg_clone,
+                    inst,
+                    timeout_secs,
+                    connect_clone,
+                    abort_clone,
+                    scheduler_clone,
+                    archive_clone,
+                    event_tx_clone,
+                    modrinth_clone,
+                    store_clone,
+                    on_inst_cb,
+                    pids_clone,
+                )
+                .await,
             )
-            .await
         });
     }
 
-    let mut results = Vec::with_capacity(job.instances.len());
+    let mut results = Vec::with_capacity(job.instances.len() + job.engines.len());
+    let mut engine_reports = Vec::with_capacity(job.engines.len());
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(res) => {
+            Ok(TaskOutcome::Client(res)) => {
                 let failed = !res.passed && res.state != InstanceState::Aborted;
                 results.push(res);
+                if job.fail_fast && failed && !abort.is_aborted() {
+                    let _ = abort.abort();
+                }
+            }
+            Ok(TaskOutcome::Engine(res, report)) => {
+                let failed = !res.passed && res.state != InstanceState::Aborted;
+                results.push(res);
+                engine_reports.push(report);
                 if job.fail_fast && failed && !abort.is_aborted() {
                     let _ = abort.abort();
                 }
@@ -598,8 +655,9 @@ pub async fn execute_job_with_options(
         t.abort();
     }
 
-    // Evaluate optional server completion rule (supports server-only test jobs).
+    // Evaluate optional server completion rule (supports server-only and Manhattan jobs).
     let mut server_passed = true;
+    let mut collected_server_logs: Vec<String> = Vec::new();
     if let Some(srv_arc) = server_handle {
         let mut srv = srv_arc.lock().await;
         let srv_logs = srv.logs();
@@ -610,14 +668,34 @@ pub async fn execute_job_with_options(
                     exit_code: srv_exit,
                     timed_out: false,
                     aborted: abort.is_aborted(),
-                    logs: srv_logs,
+                    logs: srv_logs.clone(),
                     instance_dir: config.servers_dir().join(run_id.to_string()),
                 };
-                server_passed = evaluate_rule(rule, &eval_ctx)
-                    .map(|r| r.passed)
-                    .unwrap_or(false);
+                match evaluate_rule(rule, &eval_ctx) {
+                    Ok(eval_res) => {
+                        server_passed = eval_res.passed;
+                        let _ = event_tx.send(RunEvent::TestEvaluated {
+                            run_id,
+                            instance_id: "server".to_string(),
+                            passed: eval_res.passed,
+                            reason: eval_res.reason,
+                            timestamp: Utc::now(),
+                        });
+                    }
+                    Err(e) => {
+                        server_passed = false;
+                        let _ = event_tx.send(RunEvent::TestEvaluated {
+                            run_id,
+                            instance_id: "server".to_string(),
+                            passed: false,
+                            reason: format!("server rule evaluation error: {e}"),
+                            timestamp: Utc::now(),
+                        });
+                    }
+                }
             }
         }
+        collected_server_logs = srv_logs;
     }
 
     if let Some(listener) = ipc_listener_task {
@@ -643,6 +721,7 @@ pub async fn execute_job_with_options(
     manifest.instances = results;
     manifest.status = final_status;
     manifest.finished_at = Some(finished_at);
+    manifest.manhattan_report = ManhattanRunReport::from_parts(engine_reports, &collected_server_logs);
 
     let _ = event_tx.send(RunEvent::RunFinished {
         run_id,
@@ -657,6 +736,11 @@ pub async fn execute_job_with_options(
         writer
             .write_manifest(&manifest)
             .context("failed to write final manifest.json")?;
+        if let Some(ref report) = manifest.manhattan_report {
+            writer
+                .write_manhattan_report(report, &manifest.job_name, manifest.status)
+                .context("failed to write Manhattan run report")?;
+        }
     }
 
     if config.retention.auto_prune {

@@ -170,6 +170,14 @@ impl McpServer {
                 if let Some(theme) = args.get("theme_preset").and_then(|v| v.as_str()) {
                     cfg.theme_preset = theme.to_string();
                 }
+                if let Some(eng) = args.get("manhattan_engine_path").and_then(|v| v.as_str()) {
+                    let trimmed = eng.trim();
+                    cfg.manhattan_engine_path = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
+                }
                 cfg.save(&self.config_path)?;
                 Ok(ToolOutput::Json(serde_json::to_value(cfg)?))
             }
@@ -390,6 +398,35 @@ impl McpServer {
                 }
                 anyhow::bail!("run '{run_id}' not found");
             }
+            "get_run_report" => {
+                let run_id = args
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing required parameter 'run_id'"))?;
+                let format = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("json");
+                let cfg = DemingConfig::load_or_default(&self.config_path)?;
+                let reader = RunArchiveReader::new(cfg.runs_dir());
+                let run = reader.find_run(run_id)?;
+                let manifest = reader.load_manifest(&run.path)?;
+                let report = reader.load_manhattan_report(&run.path)?;
+                let markdown = report.as_ref().map(|r| {
+                    r.render_markdown(manifest.run_id, &manifest.job_name, manifest.status)
+                });
+                let mut payload = json!({
+                    "run_id": manifest.run_id,
+                    "job_name": manifest.job_name,
+                    "status": manifest.status,
+                    "has_manhattan_report": report.is_some(),
+                    "manhattan_report": report,
+                });
+                if format == "markdown" {
+                    payload["markdown"] = json!(markdown);
+                }
+                Ok(ToolOutput::Json(payload))
+            }
             "list_runs" => {
                 let cfg = DemingConfig::load_or_default(&self.config_path)?;
                 let reader = RunArchiveReader::new(cfg.runs_dir());
@@ -590,16 +627,20 @@ impl McpServer {
         let expanded = job.expanded();
 
         if dry_run {
+            let total_bot_workers: usize = expanded.engines.iter().map(|e| e.workers.len()).sum();
             return Ok(ToolOutput::Json(json!({
                 "dry_run": true,
                 "valid": true,
                 "job_name": expanded.name,
                 "instance_count": expanded.instances.len(),
+                "engine_count": expanded.engines.len(),
+                "total_bot_workers": total_bot_workers,
                 "has_server": expanded.server.is_some(),
                 "fail_fast": expanded.fail_fast,
                 "cloak_windows": expanded.cloak_windows,
                 "timeout_secs": expanded.timeout_secs,
                 "expanded_instance_ids": expanded.instances.iter().map(|i| &i.id).collect::<Vec<_>>(),
+                "expanded_engine_ids": expanded.engines.iter().map(|e| &e.id).collect::<Vec<_>>(),
             })));
         }
 
@@ -637,14 +678,17 @@ impl McpServer {
         });
 
         if !wait {
+            let total_bot_workers: usize = expanded.engines.iter().map(|e| e.workers.len()).sum();
             return Ok(ToolOutput::Json(json!({
                 "run_id": run_id_str,
                 "job_name": expanded.name,
                 "status": "running",
                 "instance_count": expanded.instances.len(),
+                "engine_count": expanded.engines.len(),
+                "total_bot_workers": total_bot_workers,
                 "has_server": expanded.server.is_some(),
                 "non_blocking": true,
-                "hint": "Use get_run_status, wait_for_run, tail_instance_logs, capture_screenshot, or abort_run with this run_id."
+                "hint": "Use get_run_status, get_run_report, wait_for_run, tail_instance_logs, capture_screenshot, or abort_run with this run_id."
             })));
         }
 
@@ -987,6 +1031,42 @@ pub fn diff_manifests(baseline: &RunManifest, target: &RunManifest) -> Value {
     let base_passed = baseline.instances.iter().filter(|i| i.passed).count();
     let target_passed = target.instances.iter().filter(|i| i.passed).count();
 
+    let manhattan_diff = match (&baseline.manhattan_report, &target.manhattan_report) {
+        (Some(b), Some(t)) => {
+            let b_suite: BTreeMap<&str, bool> = b
+                .suite
+                .as_ref()
+                .map(|s| s.cases.iter().map(|c| (c.id.as_str(), c.passed)).collect())
+                .unwrap_or_default();
+            let t_suite: BTreeMap<&str, bool> = t
+                .suite
+                .as_ref()
+                .map(|s| s.cases.iter().map(|c| (c.id.as_str(), c.passed)).collect())
+                .unwrap_or_default();
+            let mut suite_regressions = Vec::new();
+            let mut suite_improvements = Vec::new();
+            for (cid, &tp) in &t_suite {
+                if let Some(&bp) = b_suite.get(cid) {
+                    if bp && !tp {
+                        suite_regressions.push((*cid).to_string());
+                    } else if !bp && tp {
+                        suite_improvements.push((*cid).to_string());
+                    }
+                }
+            }
+            Some(json!({
+                "baseline_workers_passed": b.passed_workers,
+                "target_workers_passed": t.passed_workers,
+                "baseline_chunks_completed": b.total_chunks_completed,
+                "target_chunks_completed": t.total_chunks_completed,
+                "chunks_delta": (t.total_chunks_completed as i64) - (b.total_chunks_completed as i64),
+                "suite_regressions": suite_regressions,
+                "suite_improvements": suite_improvements,
+            }))
+        }
+        _ => None,
+    };
+
     json!({
         "baseline_run_id": baseline.run_id,
         "target_run_id": target.run_id,
@@ -998,6 +1078,7 @@ pub fn diff_manifests(baseline: &RunManifest, target: &RunManifest) -> Value {
         "improvements": improvements,
         "unchanged_count": unchanged.len(),
         "duration_deltas": duration_deltas,
+        "manhattan_diff": manhattan_diff,
     })
 }
 

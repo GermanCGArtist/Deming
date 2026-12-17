@@ -73,7 +73,7 @@ impl LiveRunCard {
         spec: &TestJobSpec,
         config: &DemingConfig,
     ) -> Self {
-        let instances = spec
+        let mut instances: Vec<LiveInstanceState> = spec
             .instances
             .iter()
             .map(|inst| LiveInstanceState {
@@ -96,6 +96,28 @@ impl LiveRunCard {
                 reason: None,
             })
             .collect();
+
+        for eng in &spec.engines {
+            instances.push(LiveInstanceState {
+                instance_id: eng.id.clone(),
+                state: InstanceState::Queued,
+                status_message: Some(format!(
+                    "Rust Bot ({}) · {} worker(s)",
+                    eng.resolved_mode().label(),
+                    eng.workers.len()
+                )),
+                ram_mb: eng.effective_ram_mb(),
+                cpu_cores: 1,
+                pid: None,
+                started_at: None,
+                finished_at: None,
+                progress: None,
+                logs: Vec::new(),
+                screenshots: Vec::new(),
+                passed: None,
+                reason: None,
+            });
+        }
 
         Self {
             run_id,
@@ -322,6 +344,7 @@ mod tests {
         let cfg = DemingConfig::default();
         let spec = TestJobSpec {
             name: "test-job".to_string(),
+            engines: Vec::new(),
             instances: vec![InstanceSpec {
                 id: "c1".to_string(),
                 mc_version: "1.21.4".to_string(),

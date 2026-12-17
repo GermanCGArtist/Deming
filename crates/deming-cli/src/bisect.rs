@@ -146,6 +146,7 @@ pub async fn run_bisect(config: &DemingConfig, bisect_cfg: &BisectConfig) -> Res
 
         let job = TestJobSpec {
             name: format!("bisect-step-{step_num}"),
+            engines: Vec::new(),
             instances: vec![
                 make_inst("bisect-left", "BisectLeft", &left),
                 make_inst("bisect-right", "BisectRight", &right),

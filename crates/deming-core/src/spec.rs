@@ -210,6 +210,110 @@ pub struct ServerSpec {
     pub test_rule: Option<TestCompletionRule>,
 }
 
+/// Execution mode for a local Manhattan Rust bot engine group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineMode {
+    JoinProbe,
+    FleetProbe,
+    LeaseProbe,
+    Worker,
+}
+
+impl EngineMode {
+    /// All supported engine modes.
+    pub const ALL: [EngineMode; 4] = [
+        Self::JoinProbe,
+        Self::FleetProbe,
+        Self::LeaseProbe,
+        Self::Worker,
+    ];
+
+    /// CLI subcommand argument passed to `manhattan-engine`.
+    pub const fn as_cli_arg(self) -> &'static str {
+        match self {
+            Self::JoinProbe => "join-probe",
+            Self::FleetProbe => "fleet-probe",
+            Self::LeaseProbe => "lease-probe",
+            Self::Worker => "worker",
+        }
+    }
+
+    /// Human-readable label for UI display and reports.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::JoinProbe => "Join Probe",
+            Self::FleetProbe => "Fleet Probe",
+            Self::LeaseProbe => "Lease Probe",
+            Self::Worker => "Worker",
+        }
+    }
+}
+
+/// A local Manhattan Rust bot process managing one offline Minecraft connection per worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EngineSpec {
+    /// Unique identifier for this engine group within the job (1-16 ASCII alphanumeric or `_`).
+    pub id: String,
+    /// Offline worker identities managed by this engine process.
+    pub workers: Vec<String>,
+    /// Require a compatible Fleet v5 `welcome` handshake.
+    #[serde(default)]
+    pub require_fleet: bool,
+    /// Require acquiring a Fleet work lease during the probe.
+    #[serde(default)]
+    pub require_lease: bool,
+    /// Explicit execution mode (`join-probe`, `fleet-probe`, `lease-probe`, or `worker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<EngineMode>,
+    /// Optional per-engine override path to the `manhattan-engine` executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<PathBuf>,
+    /// Optional RAM reservation in MiB for scheduler accounting (defaults to `256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_mb: Option<u64>,
+    /// Optional worker timeout override passed via `MANHATTAN_WORKER_TIMEOUT_SECS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_timeout_secs: Option<u64>,
+    /// Optional extra environment variables passed to the engine process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl EngineSpec {
+    /// Resolves the effective [`EngineMode`] from `mode`, `require_lease`, and `require_fleet`.
+    pub fn resolved_mode(&self) -> EngineMode {
+        if let Some(mode) = self.mode {
+            mode
+        } else if self.require_lease {
+            EngineMode::LeaseProbe
+        } else if self.require_fleet {
+            EngineMode::FleetProbe
+        } else {
+            EngineMode::JoinProbe
+        }
+    }
+
+    /// Returns `true` when Fleet v5 handshake verification is required.
+    pub fn effective_require_fleet(&self) -> bool {
+        self.require_fleet
+            || matches!(
+                self.resolved_mode(),
+                EngineMode::FleetProbe | EngineMode::LeaseProbe | EngineMode::Worker
+            )
+    }
+
+    /// Returns `true` when Fleet work-lease verification is required.
+    pub fn effective_require_lease(&self) -> bool {
+        self.require_lease || matches!(self.resolved_mode(), EngineMode::LeaseProbe)
+    }
+
+    /// Effective scheduler RAM reservation in MiB (defaults to 256 MiB).
+    pub fn effective_ram_mb(&self) -> u64 {
+        self.ram_mb.unwrap_or(256)
+    }
+}
+
 /// Top-level specification for a multi-instance (and optional server) test job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TestJobSpec {
@@ -218,6 +322,9 @@ pub struct TestJobSpec {
     /// Client instances to run as part of this job.
     #[serde(default)]
     pub instances: Vec<InstanceSpec>,
+    /// Local Manhattan Rust bot engine groups to run against the dedicated server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<EngineSpec>,
     /// Optional declarative matrix that expands into additional client instances.
     #[serde(default)]
     pub matrix: Option<MatrixSpec>,
@@ -317,6 +424,7 @@ mod tests {
 
         let spec = TestJobSpec {
             name: "fabric-multiplayer-smoke".to_string(),
+            engines: Vec::new(),
             instances: vec![
                 InstanceSpec {
                     id: "client-1".to_string(),
@@ -404,6 +512,7 @@ mod tests {
     fn matrix_expansion_generates_cartesian_instances() {
         let spec = TestJobSpec {
             name: "bulk-matrix".to_string(),
+            engines: Vec::new(),
             instances: vec![],
             matrix: Some(MatrixSpec {
                 mc_versions: vec!["1.21.4".to_string(), "1.21.1".to_string()],
@@ -437,5 +546,35 @@ mod tests {
                 username: "Bot_1".to_string()
             }
         );
+    }
+
+    #[test]
+    fn engine_spec_parses_all_manhattan_modes_and_round_trips() {
+        let raw = r#"{
+            "name": "manhattan-modes",
+            "engines": [
+                { "id": "join_a", "workers": ["Rust01"] },
+                { "id": "fleet_a", "workers": ["Rust02"], "require_fleet": true },
+                { "id": "lease_a", "workers": ["Rust03"], "require_fleet": true, "require_lease": true },
+                { "id": "worker_a", "workers": ["Rust04", "Rust05"], "require_fleet": true, "mode": "worker", "ram_mb": 384, "worker_timeout_secs": 600 }
+            ],
+            "timeout_secs": 120
+        }"#;
+
+        let parsed: TestJobSpec = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.engines.len(), 4);
+        assert_eq!(parsed.engines[0].resolved_mode(), EngineMode::JoinProbe);
+        assert!(!parsed.engines[0].effective_require_fleet());
+        assert_eq!(parsed.engines[1].resolved_mode(), EngineMode::FleetProbe);
+        assert!(parsed.engines[1].effective_require_fleet());
+        assert_eq!(parsed.engines[2].resolved_mode(), EngineMode::LeaseProbe);
+        assert!(parsed.engines[2].effective_require_lease());
+        assert_eq!(parsed.engines[3].resolved_mode(), EngineMode::Worker);
+        assert_eq!(parsed.engines[3].effective_ram_mb(), 384);
+        assert_eq!(parsed.engines[3].worker_timeout_secs, Some(600));
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        let round_tripped: TestJobSpec = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_tripped, parsed);
     }
 }

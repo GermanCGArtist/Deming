@@ -24,6 +24,7 @@ pub fn refresh_runs(state: &mut UiState) {
                 if idx >= state.history.runs.len() {
                     state.history.selected_run_idx = None;
                     state.history.selected_manifest = None;
+                    state.history.selected_manhattan_report = None;
                     state.history.screenshots.clear();
                     state.history.log_matches.clear();
                 }
@@ -38,6 +39,7 @@ pub fn refresh_runs(state: &mut UiState) {
 fn select_run(ui_ctx: &egui::Context, state: &mut UiState, idx: usize) {
     state.history.selected_run_idx = Some(idx);
     state.history.selected_manifest = None;
+    state.history.selected_manhattan_report = None;
     state.history.log_matches.clear();
     state.history.log_search_error = None;
     state.history.screenshots.clear();
@@ -50,8 +52,16 @@ fn select_run(ui_ctx: &egui::Context, state: &mut UiState, idx: usize) {
     let reader = RunArchiveReader::new(state.config.runs_dir());
 
     match reader.load_manifest(&run.path) {
-        Ok(m) => state.history.selected_manifest = Some(m),
+        Ok(m) => {
+            state.history.selected_manhattan_report = m.manhattan_report.clone();
+            state.history.selected_manifest = Some(m);
+        }
         Err(e) => state.history.load_error = Some(format!("Failed to load manifest: {e}")),
+    }
+    if state.history.selected_manhattan_report.is_none() {
+        if let Ok(Some(rpt)) = reader.load_manhattan_report(&run.path) {
+            state.history.selected_manhattan_report = Some(rpt);
+        }
     }
 
     if let Ok(shots) = reader.list_screenshots(&run.path, None) {
@@ -351,6 +361,12 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiState) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Manifest Summary
+                    let mut manhattan_ctx: Option<(
+                        uuid::Uuid,
+                        String,
+                        deming_core::RunStatus,
+                        deming_core::ManhattanRunReport,
+                    )> = None;
                     if let Some(ref manifest) = state.history.selected_manifest {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -395,6 +411,20 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiState) {
                             });
                             ui.add_space(3.0);
                         }
+
+                        if let Some(ref report) = state.history.selected_manhattan_report {
+                            manhattan_ctx = Some((
+                                manifest.run_id,
+                                manifest.job_name.clone(),
+                                manifest.status,
+                                report.clone(),
+                            ));
+                        }
+                    }
+
+                    if let Some((run_id, job_name, status, report)) = manhattan_ctx {
+                        ui.add_space(8.0);
+                        render_manhattan_report_panel(ui, run_id, &job_name, status, &report, state);
                     }
 
                     ui.add_space(10.0);
@@ -572,5 +602,134 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiState) {
                     }
                 });
         });
+    });
+}
+
+fn render_manhattan_report_panel(
+    ui: &mut egui::Ui,
+    run_id: uuid::Uuid,
+    job_name: &str,
+    status: deming_core::RunStatus,
+    report: &deming_core::ManhattanRunReport,
+    state: &mut UiState,
+) {
+    sub_card_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Manhattan Rust Bot Report")
+                    .strong()
+                    .color(ACCENT_EMERALD),
+            );
+            status_badge(
+                ui,
+                &format!(
+                    "{}/{} workers passed",
+                    report.passed_workers, report.total_workers
+                ),
+                if report.passed_workers == report.total_workers {
+                    ACCENT_EMERALD
+                } else {
+                    DANGER_RED
+                },
+            );
+            status_badge(
+                ui,
+                &format!("{} chunks", report.total_chunks_completed),
+                TEXT_PRIMARY,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Export Report (.md)").clicked() {
+                    let md = report.render_markdown(run_id, job_name, status);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Markdown", &["md"])
+                        .set_file_name(format!("{job_name}-report.md"))
+                        .save_file()
+                    {
+                        match std::fs::write(&path, md) {
+                            Ok(()) => {
+                                state.toast = Some(StatusToast {
+                                    is_error: false,
+                                    text: format!("Exported report to {}", path.display()),
+                                    created_at: Utc::now(),
+                                });
+                            }
+                            Err(e) => {
+                                state.toast = Some(StatusToast {
+                                    is_error: true,
+                                    text: format!("Export failed: {e}"),
+                                    created_at: Utc::now(),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        for eng in &report.engines {
+            for w in &eng.workers {
+                ui.label(
+                    RichText::new(format!(
+                        "  {} [{} / {}]: {} · ready={} · fleet={} · chunks={} · lease={}",
+                        w.worker,
+                        w.engine_id,
+                        w.mode.as_cli_arg(),
+                        if w.passed { "PASS" } else { "FAIL" },
+                        w.ready,
+                        w.fleet_welcomed,
+                        w.chunks_completed,
+                        w.lease.as_deref().unwrap_or("-")
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(if w.passed { TEXT_PRIMARY } else { DANGER_RED }),
+                );
+            }
+        }
+
+        for b in &report.bench_results {
+            ui.label(
+                RichText::new(format!(
+                    "  Bench {}: {} ({})",
+                    b.scenario,
+                    if b.passed { "PASS" } else { "FAIL" },
+                    b.detail
+                ))
+                .monospace()
+                .size(11.0)
+                .color(if b.passed { ACCENT_EMERALD } else { DANGER_RED }),
+            );
+        }
+
+        if let Some(ref suite) = report.suite {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Suite: {}/{} passed ({:.2}%), {} failed",
+                    suite.passed,
+                    suite.total,
+                    suite.pass_rate_pct(),
+                    suite.failed
+                ))
+                .strong()
+                .size(11.5)
+                .color(if suite.failed == 0 {
+                    ACCENT_EMERALD
+                } else {
+                    WARN_AMBER
+                }),
+            );
+            for fam in &suite.families {
+                ui.label(
+                    RichText::new(format!(
+                        "  {} — {}/{} passed ({} failed)",
+                        fam.family, fam.passed, fam.total, fam.failed
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+            }
+        }
     });
 }

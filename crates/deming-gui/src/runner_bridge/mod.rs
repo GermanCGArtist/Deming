@@ -62,7 +62,7 @@ pub enum BridgeMessage {
     LocalRunInitialized {
         run_id: Uuid,
         job_name: String,
-        spec: TestJobSpec,
+        spec: Box<TestJobSpec>,
     },
     RunEventReceived {
         run_id: String,
@@ -76,7 +76,7 @@ pub enum BridgeMessage {
     },
     LocalRunFinished {
         run_id: Uuid,
-        result: Result<RunManifest, String>,
+        result: Result<Box<RunManifest>, String>,
     },
     MsaDeviceCodeReady(Result<DeviceCodePrompt, String>),
     MsaLoginFinished(Result<MsaSession, String>),

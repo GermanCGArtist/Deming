@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use deming_archive::{LogMatch, RetentionReport, RunInfo, ScreenshotInfo};
-use deming_core::{DemingConfig, DemingLockfile, ModsManifest, RunManifest};
+use deming_core::{
+    DemingConfig, DemingLockfile, ManhattanRunReport, ModsManifest, RunManifest,
+};
 use deming_fetch::{InstalledUpdateResult, SyncPlan, UpdateCheckResult};
 
 use crate::preset::BuilderState;
@@ -71,6 +73,7 @@ pub struct HistoryState {
     pub runs: Vec<RunInfo>,
     pub selected_run_idx: Option<usize>,
     pub selected_manifest: Option<RunManifest>,
+    pub selected_manhattan_report: Option<ManhattanRunReport>,
     pub load_error: Option<String>,
     pub log_regex: String,
     pub log_case_sensitive: bool,

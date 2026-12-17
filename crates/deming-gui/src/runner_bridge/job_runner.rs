@@ -54,7 +54,7 @@ impl GuiBridge {
                 BridgeMessage::LocalRunInitialized {
                     run_id,
                     job_name: spec.name.clone(),
-                    spec: spec.clone(),
+                    spec: Box::new(spec.clone()),
                 },
             );
 
@@ -115,6 +115,7 @@ impl GuiBridge {
 
             let result = execute_job_with_ipc_options(&config, &spec, run_abort, options)
                 .await
+                .map(Box::new)
                 .map_err(|e| format!("{e:#}"));
 
             let _ = forwarder.await;

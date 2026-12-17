@@ -14,10 +14,12 @@ use deming_runner::AbortHandle;
 use serde_json::json;
 
 use super::args::{
-    AccountAction, AccountCommand, AddArgs, BisectArgs, Cli, Commands, ConfigAction, ConfigCommand,
-    ConfigSetArgs, RunAction, RunCommand, SearchArgs, SyncArgs, UpdateAction, UpdateCommand,
+    AccountAction, AccountCommand, AddArgs, BisectArgs, BotsAction, BotsCommand, Cli, Commands,
+    ConfigAction, ConfigCommand, ConfigSetArgs, ReportFormatArg, RunAction, RunCommand, SearchArgs,
+    SyncArgs, UpdateAction, UpdateCommand,
 };
 use crate::bisect::{run_bisect, BisectConfig};
+use crate::bots::{build_bots_job_spec, run_bots_suite};
 use crate::mcp;
 use crate::orchestrator::{
     default_config_path, execute_job_with_ipc_options, JobExecutionOptions, DEFAULT_MSA_CLIENT_ID,
@@ -43,6 +45,13 @@ pub fn apply_config_updates(config: &mut DemingConfig, args: &ConfigSetArgs) {
     }
     if let Some(prio) = args.priority {
         config.global_limits.process_priority = prio.into();
+    }
+    if let Some(eng) = &args.manhattan_engine {
+        config.manhattan_engine_path = if eng.as_os_str().is_empty() {
+            None
+        } else {
+            Some(eng.clone())
+        };
     }
 }
 
@@ -71,6 +80,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Add(args) => handle_add(args, cli.json)?,
         Commands::Sync(args) => handle_sync(args, &config, cli.json).await?,
         Commands::Bisect(args) => handle_bisect(args, &config, cli.json).await?,
+        Commands::Bots(cmd) => handle_bots(cmd, &config, cli.json).await?,
         Commands::Update(cmd) => handle_update(cmd, &config, cli.json).await?,
         Commands::Mcp => unreachable!(),
     }
@@ -98,6 +108,14 @@ fn handle_config(
                     config.global_limits.default_instance_ram_mb,
                     config.global_limits.default_cpu_cores_per_instance,
                     config.global_limits.process_priority
+                );
+                println!(
+                    "Manhattan:   {}",
+                    config
+                        .manhattan_engine_path
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "(not set; uses MANHATTAN_ENGINE)".to_string())
                 );
             }
         }
@@ -200,6 +218,9 @@ async fn handle_run(cmd: RunCommand, config: &DemingConfig, json_out: bool) -> R
             job_file,
             run_id,
             cloak,
+            engine_bin,
+            report_md,
+            report_json,
         } => {
             let raw = std::fs::read_to_string(&job_file)
                 .with_context(|| format!("failed to read job file {}", job_file.display()))?;
@@ -208,36 +229,59 @@ async fn handle_run(cmd: RunCommand, config: &DemingConfig, json_out: bool) -> R
             if cloak {
                 job.cloak_windows = true;
             }
+            deming_engine::apply_engine_binary_override(&mut job, engine_bin.as_deref());
 
-            let abort = Arc::new(AbortHandle::new());
-            let abort_for_sig = Arc::clone(&abort);
-            let sig_task = tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    let _ = abort_for_sig.abort();
-                }
-            });
-            let options = JobExecutionOptions {
-                run_id,
-                ..JobExecutionOptions::default()
-            };
-            let manifest = execute_job_with_ipc_options(config, &job, abort, options).await?;
-            sig_task.abort();
+            let manifest = execute_submitted_job(config, &job, run_id).await?;
+            write_optional_report_files(
+                &manifest,
+                manifest.manhattan_report.as_ref(),
+                report_md.as_deref(),
+                report_json.as_deref(),
+            )?;
 
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {
-                println!(
-                    "Run {} ({}) finished with status {:?}",
-                    manifest.run_id, manifest.job_name, manifest.status
-                );
-                for inst in &manifest.instances {
+                print_run_summary(&manifest);
+            }
+        }
+        RunAction::Report {
+            run_id,
+            format,
+            out,
+        } => {
+            let run = reader.find_run(&run_id)?;
+            let manifest = reader.load_manifest(&run.path)?;
+            let manhattan = reader.load_manhattan_report(&run.path)?;
+            let eff_format = if json_out && matches!(format, ReportFormatArg::Text) {
+                ReportFormatArg::Json
+            } else {
+                format
+            };
+            let rendered = render_run_report(&manifest, manhattan.as_ref(), eff_format)?;
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&out_path, &rendered)?;
+                if json_out {
                     println!(
-                        "  - {}: {:?} (passed={}) {}",
-                        inst.instance_id,
-                        inst.state,
-                        inst.passed,
-                        inst.reason.as_deref().unwrap_or("")
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "run_id": manifest.run_id,
+                            "path": out_path,
+                            "format": format!("{eff_format:?}").to_ascii_lowercase(),
+                        }))?
                     );
+                } else {
+                    println!("Wrote report to {}", out_path.display());
+                }
+            } else {
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
+                    println!();
                 }
             }
         }
@@ -264,6 +308,14 @@ async fn handle_run(cmd: RunCommand, config: &DemingConfig, json_out: bool) -> R
                         "  - {}: {:?} (passed={}, exit_code={:?})",
                         inst.instance_id, inst.state, inst.passed, inst.exit_code
                     );
+                }
+                if let Some(report) = manifest
+                    .manhattan_report
+                    .clone()
+                    .or_else(|| reader.load_manhattan_report(&run.path).ok().flatten())
+                {
+                    println!();
+                    print!("{}", report.render_text_summary());
                 }
             }
         }
@@ -557,6 +609,191 @@ async fn handle_update(cmd: UpdateCommand, config: &DemingConfig, json_out: bool
                     res.updated_binaries.len()
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+async fn execute_submitted_job(
+    config: &DemingConfig,
+    job: &TestJobSpec,
+    run_id: Option<uuid::Uuid>,
+) -> Result<deming_core::RunManifest> {
+    let abort = Arc::new(AbortHandle::new());
+    let abort_for_sig = Arc::clone(&abort);
+    let sig_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = abort_for_sig.abort();
+        }
+    });
+    let options = JobExecutionOptions {
+        run_id,
+        ..JobExecutionOptions::default()
+    };
+    let manifest = execute_job_with_ipc_options(config, job, abort, options).await?;
+    sig_task.abort();
+    Ok(manifest)
+}
+
+fn print_run_summary(manifest: &deming_core::RunManifest) {
+    println!(
+        "Run {} ({}) finished with status {:?}",
+        manifest.run_id, manifest.job_name, manifest.status
+    );
+    for inst in &manifest.instances {
+        println!(
+            "  - {}: {:?} (passed={}) {}",
+            inst.instance_id,
+            inst.state,
+            inst.passed,
+            inst.reason.as_deref().unwrap_or("")
+        );
+    }
+    if let Some(ref report) = manifest.manhattan_report {
+        println!();
+        print!("{}", report.render_text_summary());
+    }
+}
+
+fn write_optional_report_files(
+    manifest: &deming_core::RunManifest,
+    manhattan: Option<&deming_core::ManhattanRunReport>,
+    report_md: Option<&Path>,
+    report_json: Option<&Path>,
+) -> Result<()> {
+    if let Some(md_path) = report_md {
+        let md = render_run_report(manifest, manhattan, ReportFormatArg::Markdown)?;
+        if let Some(parent) = md_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(md_path, md)?;
+    }
+    if let Some(json_path) = report_json {
+        let json_str = render_run_report(manifest, manhattan, ReportFormatArg::Json)?;
+        if let Some(parent) = json_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(json_path, json_str)?;
+    }
+    Ok(())
+}
+
+fn render_run_report(
+    manifest: &deming_core::RunManifest,
+    manhattan: Option<&deming_core::ManhattanRunReport>,
+    format: ReportFormatArg,
+) -> Result<String> {
+    match format {
+        ReportFormatArg::Json => {
+            let val = json!({
+                "run_id": manifest.run_id,
+                "job_name": manifest.job_name,
+                "status": manifest.status,
+                "instances": manifest.instances,
+                "manhattan_report": manhattan,
+            });
+            Ok(serde_json::to_string_pretty(&val)?)
+        }
+        ReportFormatArg::Markdown => {
+            if let Some(report) = manhattan {
+                Ok(report.render_markdown(manifest.run_id, &manifest.job_name, manifest.status))
+            } else {
+                let mut md = format!(
+                    "# Run Report: {}\n\n- **Run ID:** `{}`\n- **Status:** `{:?}`\n\n| Instance | State | Passed | Reason |\n| --- | --- | :---: | --- |\n",
+                    manifest.job_name, manifest.run_id, manifest.status
+                );
+                for inst in &manifest.instances {
+                    md.push_str(&format!(
+                        "| {} | {:?} | {} | {} |\n",
+                        inst.instance_id,
+                        inst.state,
+                        if inst.passed { "yes" } else { "no" },
+                        inst.reason.as_deref().unwrap_or("-")
+                    ));
+                }
+                Ok(md)
+            }
+        }
+        ReportFormatArg::Text => {
+            let mut out = format!(
+                "Run {} ({}) — {:?}\n",
+                manifest.run_id, manifest.job_name, manifest.status
+            );
+            for inst in &manifest.instances {
+                out.push_str(&format!(
+                    "  - {}: {:?} (passed={}) {}\n",
+                    inst.instance_id,
+                    inst.state,
+                    inst.passed,
+                    inst.reason.as_deref().unwrap_or("")
+                ));
+            }
+            if let Some(report) = manhattan {
+                out.push('\n');
+                out.push_str(&report.render_text_summary());
+            }
+            Ok(out)
+        }
+    }
+}
+
+async fn handle_bots(cmd: BotsCommand, config: &DemingConfig, json_out: bool) -> Result<()> {
+    match cmd.action {
+        BotsAction::Check { engine_bin } => {
+            let resolved = deming_engine::resolve_engine_binary(config, engine_bin.as_deref())?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "valid": true,
+                        "manhattan_engine_path": resolved,
+                    }))?
+                );
+            } else {
+                println!("Manhattan Engine binary OK: {}", resolved.display());
+            }
+        }
+        BotsAction::Run(args) => {
+            let job = build_bots_job_spec(&args)?;
+            if args.dry_run {
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&job)?);
+                } else {
+                    println!(
+                        "[dry-run] Prepared Manhattan bot job '{}' with {} engine group(s):",
+                        job.name,
+                        job.engines.len()
+                    );
+                    for eng in &job.engines {
+                        println!(
+                            "  - {} [{}]: workers={:?}",
+                            eng.id,
+                            eng.resolved_mode().as_cli_arg(),
+                            eng.workers
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let manifest = execute_submitted_job(config, &job, None).await?;
+            write_optional_report_files(
+                &manifest,
+                manifest.manhattan_report.as_ref(),
+                args.report_md.as_deref(),
+                args.report_json.as_deref(),
+            )?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                print_run_summary(&manifest);
+            }
+        }
+        BotsAction::Suite(args) => {
+            run_bots_suite(config, &args, json_out).await?;
         }
     }
     Ok(())

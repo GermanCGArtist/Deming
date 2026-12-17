@@ -1,6 +1,6 @@
 //! Test Builder UI draft schema types and helper constants.
 
-use deming_core::ModLoader;
+use deming_core::{EngineMode, ModLoader};
 use serde::{Deserialize, Serialize};
 
 /// Editable mod entry inside the Test Builder UI.
@@ -160,6 +160,40 @@ impl InstanceDraft {
     }
 }
 
+/// Editable draft for a [`deming_core::EngineSpec`] (Manhattan Rust bot group).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineDraft {
+    pub id: String,
+    pub mode: EngineMode,
+    pub workers_text: String,
+    pub require_fleet: bool,
+    pub require_lease: bool,
+    pub binary_path: String,
+    pub use_custom_ram: bool,
+    pub ram_mb: u64,
+    pub worker_timeout_secs: u64,
+    pub use_worker_timeout: bool,
+}
+
+impl EngineDraft {
+    pub fn new_with_index(index: usize) -> Self {
+        let suffix = char::from(b'a' + ((index.saturating_sub(1)) % 26) as u8);
+        let base_bot = (index.saturating_sub(1)) * 2 + 1;
+        Self {
+            id: format!("engine_{suffix}"),
+            mode: EngineMode::Worker,
+            workers_text: format!("Rust{base_bot:02}, Rust{:02}", base_bot + 1),
+            require_fleet: true,
+            require_lease: false,
+            binary_path: String::new(),
+            use_custom_ram: false,
+            ram_mb: 256,
+            worker_timeout_secs: 420,
+            use_worker_timeout: false,
+        }
+    }
+}
+
 /// Editable draft for an optional [`deming_core::ServerSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerDraft {
@@ -176,6 +210,10 @@ pub struct ServerDraft {
     pub use_custom_ram: bool,
     pub ram_mb: u64,
     pub properties_text: String,
+    #[serde(default)]
+    pub on_ready_commands: Vec<String>,
+    #[serde(default)]
+    pub test_rule: Option<CompletionRuleDraft>,
 }
 
 impl Default for ServerDraft {
@@ -194,6 +232,8 @@ impl Default for ServerDraft {
             use_custom_ram: false,
             ram_mb: 2048,
             properties_text: "gamemode=creative\ndifficulty=peaceful".to_string(),
+            on_ready_commands: Vec::new(),
+            test_rule: None,
         }
     }
 }
@@ -203,6 +243,12 @@ impl Default for ServerDraft {
 pub struct BuilderState {
     pub job_name: String,
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub fail_fast: bool,
+    #[serde(default)]
+    pub cloak_windows: bool,
+    #[serde(default)]
+    pub engines: Vec<EngineDraft>,
     pub instances: Vec<InstanceDraft>,
     pub server: ServerDraft,
 }
@@ -212,6 +258,9 @@ impl Default for BuilderState {
         Self {
             job_name: "mod-smoke-test".to_string(),
             timeout_secs: 300,
+            fail_fast: false,
+            cloak_windows: false,
+            engines: Vec::new(),
             instances: vec![InstanceDraft::new_with_index(1)],
             server: ServerDraft::default(),
         }

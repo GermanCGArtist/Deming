@@ -41,6 +41,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     "theme_preset": {
                         "type": "string",
                         "enum": ["synth_terminal", "gruvbox_pixel", "tokyo_night", "drafting_paper"]
+                    },
+                    "manhattan_engine_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local Manhattan Rust `manhattan-engine` executable (empty string clears)."
                     }
                 }
             }
@@ -204,6 +208,22 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "run_id": { "type": "string" }
+                },
+                "required": ["run_id"]
+            }
+        }),
+        json!({
+            "name": "get_run_report",
+            "description": "Get the structured Manhattan Rust bot, Fleet benchmark, and Suite execution report (JSON and/or Markdown) for a completed run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["json", "markdown"],
+                        "default": "json"
+                    }
                 },
                 "required": ["run_id"]
             }

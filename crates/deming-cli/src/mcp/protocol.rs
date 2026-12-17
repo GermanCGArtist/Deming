@@ -283,6 +283,14 @@ impl McpServer {
                         "description": format!("Full RunManifest for {}", r.job_name.as_deref().unwrap_or(&r.name)),
                         "mimeType": "application/json"
                     }));
+                    if let Ok(Some(_)) = reader.load_manhattan_report(&r.path) {
+                        out.push(json!({
+                            "uri": format!("deming://runs/{id}/report"),
+                            "name": format!("Run {id} Manhattan Report"),
+                            "description": format!("Structured Manhattan Rust bot report for {}", r.job_name.as_deref().unwrap_or(&r.name)),
+                            "mimeType": "application/json"
+                        }));
+                    }
                 }
             }
         }
@@ -316,6 +324,15 @@ impl McpServer {
                     "uri": uri,
                     "mimeType": "application/json",
                     "text": serde_json::to_string_pretty(&manifest)?
+                })]);
+            }
+            if parts.len() == 2 && parts[1] == "report" {
+                let run = reader.find_run(parts[0])?;
+                let report = reader.load_manhattan_report(&run.path)?;
+                return Ok(vec![json!({
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&report)?
                 })]);
             }
             if parts.len() == 3 && parts[1] == "logs" {

@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use deming_core::{RunEvent, RunManifest, RunStatus};
+use deming_core::{parse_engine_output, ManhattanRunReport, RunEvent, RunManifest, RunStatus};
 use regex::Regex;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -204,6 +204,66 @@ impl RunArchiveReader {
         } else {
             Err(ArchiveError::RunNotFound(path.display().to_string()))
         }
+    }
+
+    /// Loads [`ManhattanRunReport`] from `manifest.json`, `manhattan-report.json`, or
+    /// reconstructs it on the fly from archived engine and server logs.
+    pub fn load_manhattan_report(
+        &self,
+        run_path: impl AsRef<Path>,
+    ) -> Result<Option<ManhattanRunReport>> {
+        let path = run_path.as_ref();
+        let manifest = self.load_manifest(path)?;
+        if let Some(report) = manifest.manhattan_report.clone() {
+            return Ok(Some(report));
+        }
+
+        if path.is_dir() {
+            let report_file = path.join("manhattan-report.json");
+            if report_file.exists() {
+                let data = fs::read_to_string(report_file)?;
+                let report: ManhattanRunReport = serde_json::from_str(&data)?;
+                return Ok(Some(report));
+            }
+        } else if path.is_file() {
+            let file = File::open(path)?;
+            let mut archive = ZipArchive::new(file)?;
+            for i in 0..archive.len() {
+                let mut zip_file = archive.by_index(i)?;
+                let name = zip_file.name();
+                if name == "manhattan-report.json" || name.ends_with("/manhattan-report.json") {
+                    let mut content = String::new();
+                    zip_file.read_to_string(&mut content)?;
+                    let report: ManhattanRunReport = serde_json::from_str(&content)?;
+                    return Ok(Some(report));
+                }
+            }
+        }
+
+        let server_logs = self
+            .tail_logs(path, "server", Some("latest.log"), usize::MAX)
+            .unwrap_or_default();
+        let mut engine_reports = Vec::with_capacity(manifest.spec.engines.len());
+        for engine in &manifest.spec.engines {
+            let lines = self
+                .tail_logs(path, &engine.id, Some("latest.log"), usize::MAX)
+                .unwrap_or_default();
+            let output = lines.join("\n");
+            let inst_res = manifest
+                .instances
+                .iter()
+                .find(|i| i.instance_id == engine.id);
+            let exit_code = inst_res.and_then(|i| i.exit_code);
+            let duration_ms = inst_res.and_then(|i| i.duration_ms);
+            let err_override = inst_res
+                .filter(|i| !i.passed)
+                .and_then(|i| i.reason.clone());
+            let (group, _) =
+                parse_engine_output(engine, &output, exit_code, duration_ms, err_override);
+            engine_reports.push(group);
+        }
+
+        Ok(ManhattanRunReport::from_parts(engine_reports, &server_logs))
     }
 
     /// Loads all JSON lines from `events.jsonl` into a vector of [`RunEvent`].

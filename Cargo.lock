@@ -1383,6 +1383,7 @@ dependencies = [
  "deming-ipc",
  "deming-runner",
  "dirs 6.0.0",
+ "serde_json",
  "tokio",
  "uuid",
 ]

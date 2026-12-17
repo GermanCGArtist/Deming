@@ -541,6 +541,7 @@ async fn mcp_tools_call_config_account_and_list_runs() {
         finished_at: Some(Utc::now()),
         spec: TestJobSpec {
             name: "mcp-smoke".to_string(),
+            engines: Vec::new(),
             instances: vec![],
             matrix: None,
             server: None,
@@ -551,6 +552,7 @@ async fn mcp_tools_call_config_account_and_list_runs() {
         instances: vec![],
         server_log_path: None,
         bundle_path: None,
+        manhattan_report: None,
     };
     writer.write_manifest(&manifest).expect("write manifest");
 
@@ -574,6 +576,191 @@ async fn mcp_tools_call_config_account_and_list_runs() {
     .unwrap();
     assert_eq!(runs_one.len(), 1);
     assert_eq!(runs_one[0]["job_name"], "mcp-smoke");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn mcp_config_manhattan_engine_get_run_report_compare_and_resource() {
+    use deming_core::{
+        parse_engine_output, EngineMode, EngineSpec, ManhattanRunReport, ModLoader, ServerSpec,
+        TestCompletionRule,
+    };
+    use std::collections::BTreeMap;
+
+    let (base, cfg_path) = temp_config_path();
+    std::fs::create_dir_all(&base).unwrap();
+    let ws_dir = base.join("workspace");
+    let fake_bin = base.join("manhattan-engine.exe");
+    std::fs::write(&fake_bin, b"stub").unwrap();
+    let server = McpServer::new(&cfg_path);
+
+    // 1. set_config with manhattan_engine_path
+    let set_resp = server
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "set_config",
+                "arguments": {
+                    "workspace_dir": ws_dir.to_string_lossy(),
+                    "manhattan_engine_path": fake_bin.to_string_lossy()
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(set_resp["result"]["isError"], false);
+    let saved_cfg: DemingConfig =
+        serde_json::from_str(set_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(saved_cfg.manhattan_engine_path.as_deref(), Some(fake_bin.as_path()));
+
+    // 2. Seed two Manhattan runs for get_run_report, compare_runs, and deming://runs/{id}/report
+    let engine_spec = EngineSpec {
+        id: "engine_a".into(),
+        workers: vec!["Rust01".into()],
+        require_fleet: true,
+        require_lease: false,
+        mode: Some(EngineMode::Worker),
+        binary_path: None,
+        ram_mb: None,
+        worker_timeout_secs: None,
+        env: BTreeMap::new(),
+    };
+    let (g1, _) = parse_engine_output(
+        &engine_spec,
+        r#"{"event":"ready","worker":"Rust01","chunk":true}
+{"event":"chunk_done","worker":"Rust01","chunkKey":"clear/8,8","accepted":true}
+{"event":"probe_passed","worker":"Rust01","fleet":true,"chunks":1}"#,
+        Some(0),
+        Some(900),
+        None,
+    );
+    let r1 = ManhattanRunReport::from_parts(
+        vec![g1],
+        &["SUITE_RESULT id=box/01 family=box pass=true script_pass=true checks=1/1 elapsed_ms=100 blocks_moved=1 stuck_count=0 interrupts_handled=0 deaths=0 reason=ok".into()],
+    )
+    .unwrap();
+
+    let (g2, _) = parse_engine_output(
+        &engine_spec,
+        r#"{"event":"ready","worker":"Rust01","chunk":true}
+{"event":"chunk_done","worker":"Rust01","chunkKey":"clear/8,8","accepted":true}
+{"event":"chunk_done","worker":"Rust01","chunkKey":"clear/24,8","accepted":true}
+{"event":"probe_passed","worker":"Rust01","fleet":true,"chunks":2}"#,
+        Some(0),
+        Some(1100),
+        None,
+    );
+    let r2 = ManhattanRunReport::from_parts(
+        vec![g2],
+        &["SUITE_RESULT id=box/01 family=box pass=false script_pass=false checks=0/1 elapsed_ms=200 blocks_moved=0 stuck_count=1 interrupts_handled=0 deaths=0 reason=timeout".into()],
+    )
+    .unwrap();
+
+    let run1 = Uuid::new_v4();
+    let run2 = Uuid::new_v4();
+    for (rid, rpt, status) in [
+        (run1, r1.clone(), RunStatus::Passed),
+        (run2, r2.clone(), RunStatus::Failed),
+    ] {
+        let writer = RunArchiveWriter::new(saved_cfg.runs_dir(), rid).unwrap();
+        let manifest = RunManifest {
+            run_id: rid,
+            job_name: "manhattan-worker".into(),
+            status,
+            created_at: Utc::now(),
+            started_at: Some(Utc::now()),
+            finished_at: Some(Utc::now()),
+            spec: TestJobSpec {
+                name: "manhattan-worker".into(),
+                engines: vec![engine_spec.clone()],
+                instances: vec![],
+                matrix: None,
+                server: Some(ServerSpec {
+                    mc_version: "26.3".into(),
+                    loader: ModLoader::Fabric,
+                    loader_version: None,
+                    mods: vec![],
+                    online_mode: false,
+                    port: None,
+                    server_properties: BTreeMap::new(),
+                    ready_pattern: "Done".into(),
+                    auto_connect_clients: true,
+                    ram_mb: None,
+                    on_ready_commands: vec![],
+                    test_rule: Some(TestCompletionRule::ExitCodeZero),
+                }),
+                timeout_secs: 60,
+                fail_fast: true,
+                cloak_windows: false,
+            },
+            instances: vec![],
+            server_log_path: None,
+            bundle_path: None,
+            manhattan_report: Some(rpt.clone()),
+        };
+        writer.write_manifest(&manifest).unwrap();
+        writer.write_manhattan_report(&rpt, &manifest.job_name, manifest.status).unwrap();
+    }
+
+    // 3. get_run_report (markdown)
+    let rpt_resp = server
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "get_run_report",
+                "arguments": { "run_id": run1.to_string(), "format": "markdown" }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rpt_resp["result"]["isError"], false);
+    let rpt_val: Value =
+        serde_json::from_str(rpt_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rpt_val["has_manhattan_report"], true);
+    assert!(rpt_val["markdown"].as_str().unwrap().contains("Rust01"));
+
+    // 4. compare_runs includes manhattan_diff
+    let cmp_resp = server
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "compare_runs",
+                "arguments": {
+                    "baseline_run_id": run1.to_string(),
+                    "target_run_id": run2.to_string()
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(cmp_resp["result"]["isError"], false);
+    let cmp_val: Value =
+        serde_json::from_str(cmp_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cmp_val["manhattan_diff"]["chunks_delta"], 1);
+    assert_eq!(cmp_val["manhattan_diff"]["suite_regressions"], json!(["box/01"]));
+
+    // 5. MCP resource deming://runs/{id}/report
+    let res_resp = server
+        .handle_request(json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "resources/read",
+            "params": {
+                "uri": format!("deming://runs/{run1}/report")
+            }
+        }))
+        .await
+        .unwrap();
+    let res_text = res_resp["result"]["contents"][0]["text"].as_str().unwrap();
+    let parsed_res: ManhattanRunReport = serde_json::from_str(res_text).unwrap();
+    assert_eq!(parsed_res, r1);
 
     let _ = std::fs::remove_dir_all(base);
 }

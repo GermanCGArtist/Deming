@@ -5,12 +5,13 @@ use std::path::PathBuf;
 
 use deming_auth::StoredAccount;
 use deming_core::{
-    AccountRef, InstanceSpec, ModSource, ServerSpec, TestCompletionRule, TestJobSpec,
+    AccountRef, EngineMode, EngineSpec, InstanceSpec, ModSource, ServerSpec, TestCompletionRule,
+    TestJobSpec,
 };
 
 use super::schema::{
-    AccountDraft, BuilderState, CompletionRuleDraft, CompletionRuleKind, InstanceDraft,
-    ModEntryDraft, ServerDraft,
+    AccountDraft, BuilderState, CompletionRuleDraft, CompletionRuleKind, EngineDraft,
+    InstanceDraft, ModEntryDraft, ServerDraft,
 };
 
 impl ModEntryDraft {
@@ -238,6 +239,76 @@ impl InstanceDraft {
     }
 }
 
+impl EngineDraft {
+    pub fn to_engine_spec(&self) -> Result<EngineSpec, String> {
+        let id = self.id.trim();
+        if id.is_empty() {
+            return Err("Engine ID cannot be empty".to_string());
+        }
+        let workers: Vec<String> = self
+            .workers_text
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if workers.is_empty() {
+            return Err(format!("Engine '{id}' must specify at least one worker"));
+        }
+        let bin = self.binary_path.trim();
+        let require_fleet = self.require_fleet
+            || matches!(
+                self.mode,
+                EngineMode::FleetProbe | EngineMode::LeaseProbe | EngineMode::Worker
+            );
+        let require_lease = self.require_lease || matches!(self.mode, EngineMode::LeaseProbe);
+
+        Ok(EngineSpec {
+            id: id.to_string(),
+            workers,
+            require_fleet,
+            require_lease,
+            mode: Some(self.mode),
+            binary_path: if bin.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(bin))
+            },
+            ram_mb: if self.use_custom_ram {
+                Some(self.ram_mb.max(64))
+            } else {
+                None
+            },
+            worker_timeout_secs: if self.use_worker_timeout {
+                Some(self.worker_timeout_secs.max(10))
+            } else {
+                None
+            },
+            env: BTreeMap::new(),
+        })
+    }
+
+    pub fn from_engine_spec(spec: &EngineSpec) -> Self {
+        let mode = spec.resolved_mode();
+        Self {
+            id: spec.id.clone(),
+            mode,
+            workers_text: spec.workers.join(", "),
+            require_fleet: spec.effective_require_fleet(),
+            require_lease: spec.effective_require_lease(),
+            binary_path: spec
+                .binary_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            use_custom_ram: spec.ram_mb.is_some(),
+            ram_mb: spec.ram_mb.unwrap_or(256),
+            worker_timeout_secs: spec.worker_timeout_secs.unwrap_or(420),
+            use_worker_timeout: spec.worker_timeout_secs.is_some(),
+        }
+    }
+}
+
 impl ServerDraft {
     pub fn to_server_spec(&self) -> Result<Option<ServerSpec>, String> {
         if !self.enabled {
@@ -261,6 +332,10 @@ impl ServerDraft {
 
         let server_properties = parse_properties_lines(&self.properties_text)?;
         let loader_ver = self.loader_version.trim();
+        let test_rule = match &self.test_rule {
+            Some(r) => Some(r.to_rule()?),
+            None => None,
+        };
 
         Ok(Some(ServerSpec {
             mc_version: mc.to_string(),
@@ -285,8 +360,8 @@ impl ServerDraft {
             } else {
                 None
             },
-            on_ready_commands: vec![],
-            test_rule: None,
+            on_ready_commands: self.on_ready_commands.clone(),
+            test_rule,
         }))
     }
 
@@ -314,6 +389,8 @@ impl ServerDraft {
                     use_custom_ram: s.ram_mb.is_some(),
                     ram_mb: s.ram_mb.unwrap_or(2048),
                     properties_text: props,
+                    on_ready_commands: s.on_ready_commands.clone(),
+                    test_rule: s.test_rule.as_ref().map(CompletionRuleDraft::from_rule),
                 }
             }
         }
@@ -327,29 +404,39 @@ impl BuilderState {
         if name.is_empty() {
             return Err("Job name cannot be empty".to_string());
         }
-        if self.instances.is_empty() {
-            return Err("At least one client instance is required".to_string());
+        if self.instances.is_empty() && self.engines.is_empty() {
+            return Err("At least one client instance or Manhattan bot engine is required".to_string());
         }
 
         let mut seen_ids = std::collections::HashSet::new();
         let mut instances = Vec::with_capacity(self.instances.len());
         for inst in &self.instances {
             let spec = inst.to_instance_spec()?;
-            if !seen_ids.insert(spec.id.clone()) {
+            if !seen_ids.insert(spec.id.to_ascii_lowercase()) {
                 return Err(format!("Duplicate instance ID '{}'", spec.id));
             }
             instances.push(spec);
         }
 
+        let mut engines = Vec::with_capacity(self.engines.len());
+        for eng in &self.engines {
+            let spec = eng.to_engine_spec()?;
+            if !seen_ids.insert(spec.id.to_ascii_lowercase()) {
+                return Err(format!("Duplicate engine/instance ID '{}'", spec.id));
+            }
+            engines.push(spec);
+        }
+
         let server = self.server.to_server_spec()?;
         Ok(TestJobSpec {
             name: name.to_string(),
+            engines,
             instances,
             matrix: None,
             server,
             timeout_secs: self.timeout_secs,
-            fail_fast: false,
-            cloak_windows: false,
+            fail_fast: self.fail_fast,
+            cloak_windows: self.cloak_windows,
         })
     }
 
@@ -358,6 +445,13 @@ impl BuilderState {
         Self {
             job_name: spec.name.clone(),
             timeout_secs: spec.timeout_secs,
+            fail_fast: spec.fail_fast,
+            cloak_windows: spec.cloak_windows,
+            engines: spec
+                .engines
+                .iter()
+                .map(EngineDraft::from_engine_spec)
+                .collect(),
             instances: spec
                 .instances
                 .iter()
@@ -423,6 +517,7 @@ mod tests {
 
         let original = TestJobSpec {
             name: "multiplayer-fabric-check".to_string(),
+            engines: Vec::new(),
             instances: vec![
                 InstanceSpec {
                     id: "client-1".to_string(),
@@ -544,5 +639,52 @@ mod tests {
         state.server.enabled = false;
         let spec_no_srv = state.to_test_job_spec().expect("valid spec without server");
         assert!(spec_no_srv.server.is_none());
+    }
+
+    #[test]
+    fn builder_round_trips_manhattan_engine_preset_with_server_rule() {
+        let json = r#"{
+            "name": "rust-clear-4",
+            "engines": [
+                {
+                    "id": "engine_a",
+                    "workers": ["Rust01", "Rust02"],
+                    "require_fleet": true,
+                    "mode": "worker"
+                }
+            ],
+            "server": {
+                "mc_version": "26.3",
+                "loader": "fabric",
+                "online_mode": false,
+                "server_properties": {
+                    "server-ip": "127.0.0.1",
+                    "manhattan-fleet-bench": "rust_clear_4"
+                },
+                "ready_pattern": "Done \\(",
+                "auto_connect_clients": true,
+                "ram_mb": 2048,
+                "loader_version": "0.20.1",
+                "test_rule": {
+                    "log_pattern": {
+                        "success_regex": "FLEET_BENCH_RESULT scenario=rust_clear_4 pass=true",
+                        "failure_regex": "FLEET_BENCH_RESULT scenario=rust_clear_4 pass=false"
+                    }
+                }
+            },
+            "timeout_secs": 420,
+            "fail_fast": true
+        }"#;
+
+        let draft = BuilderState::from_preset_json(json).expect("load manhattan preset");
+        assert!(draft.instances.is_empty());
+        assert_eq!(draft.engines.len(), 1);
+        assert!(draft.fail_fast);
+        assert!(draft.server.test_rule.is_some());
+
+        let round_tripped = draft.to_test_job_spec().expect("convert back");
+        assert_eq!(round_tripped.engines.len(), 1);
+        assert_eq!(round_tripped.engines[0].mode, Some(EngineMode::Worker));
+        assert!(round_tripped.server.unwrap().test_rule.is_some());
     }
 }

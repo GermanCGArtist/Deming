@@ -94,6 +94,9 @@ pub struct DemingConfig {
     /// Optional local git repository directory used by `deming update build` to fetch & build updates.
     #[serde(default)]
     pub source_repo_dir: Option<PathBuf>,
+    /// Optional absolute path to the local Manhattan Rust `manhattan-engine` executable.
+    #[serde(default)]
+    pub manhattan_engine_path: Option<PathBuf>,
 }
 
 fn default_theme_preset() -> String {
@@ -111,6 +114,7 @@ impl Default for DemingConfig {
             theme_preset: default_theme_preset(),
             github_token: None,
             source_repo_dir: None,
+            manhattan_engine_path: None,
         }
     }
 }
@@ -211,6 +215,7 @@ mod tests {
             theme_preset: "tokyo_night".to_string(),
             github_token: Some("ghp_test".to_string()),
             source_repo_dir: Some(temp_dir.join("src")),
+            manhattan_engine_path: Some(temp_dir.join("bin").join("manhattan-engine")),
         };
 
         custom.save(&config_path).unwrap();

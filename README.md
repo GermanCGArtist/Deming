@@ -275,12 +275,48 @@ deming mcp
 - `add_offline_account`: Register a new offline player username.
 - `submit_test_run`: Schedule and execute a parallel test job matrix.
 - `get_run_status`: Poll execution progress, instance states, and test pass/fail metrics.
+- `get_run_report`: Fetch structured Manhattan Rust bot, Fleet benchmark, and Suite reports (`json` or `markdown`).
 - `list_runs`: Review historical test runs and archive metadata.
 - `tail_instance_logs`: Fetch stdout/stderr logs from running or completed instances.
 - `capture_screenshot`: Take an immediate native window capture of an active client instance.
 - `abort_run`: Instantly terminate a test run and clean up all child processes.
 - `analyze_crash_log`: Parse and diagnose crash reports, stack traces, and mod conflict root causes.
 - `batch_update_mods`: Check and apply updates across mod dependencies against target MC/loader versions.
+
+---
+
+### 5. Manhattan Rust Bots (`manhattan-engine`)
+
+Deming natively supervises, runs, and reports local loopback-only **Manhattan Rust bots** (`manhattan-engine`) across CLI, MCP, and GUI.
+
+#### Configure `manhattan-engine`
+Resolution order: per-engine `binary_path` / `--engine-bin` → `MANHATTAN_ENGINE` env var → `manhattan_engine_path` in `config.json` (configurable via GUI Settings, MCP `set_config`, or CLI):
+
+```bash
+deming config set --manhattan-engine "C:\path\to\manhattan-engine.exe"
+deming bots check
+```
+
+#### Direct CLI Execution & Suite Runner
+```bash
+# Run 4 autonomous worker bots across 2 engine processes on a 26.3 Fleet server
+deming bots run --mode worker --workers Rust01,Rust02,Rust03,Rust04 --groups 2 \
+  --fleet-jar path/to/manhattan-fleet-server-1.0.0.jar \
+  --bench-jar path/to/manhattan-fleet-benchbridge-1.0.0.jar \
+  --scenario rust_clear_4 --report-md report.md
+
+# Run Manhattan suite batches and emit results.jsonl, summary.json, and report.md
+deming bots suite --cases path/to/cases --families clear_box,clear_wet --out tmp/rust-suite-out
+
+# Submit a TestJobSpec containing an `engines` array
+deming run submit tests/deming/bench-rust-clear-4.json --report-md clear-report.md
+
+# Render or export the Manhattan report for any archived run
+deming run report <RUN_ID> --format markdown --out report.md
+```
+
+#### `TestJobSpec` `engines` Schema
+Supported modes are `join-probe`, `fleet-probe`, `lease-probe`, and `worker`. Each engine reserves `ram_mb` (default `256` MiB), connects to an auto-provisioned offline `127.0.0.1` MC `26.3` server on a dynamic port, streams live JSON events to `events.jsonl` / `instances/<id>/latest.log` / Dashboard, and persists structured `manhattan-report.json` + `manhattan-report.md` (also exposed via MCP `get_run_report` and resource `deming://runs/<id>/report`).
 
 ---
 

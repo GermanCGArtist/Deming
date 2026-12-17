@@ -2,6 +2,7 @@
 
 mod accounts_panel;
 mod clients_panel;
+mod engines_panel;
 mod server_panel;
 
 use chrono::Utc;
@@ -194,6 +195,10 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiState, bridge: &GuiBridge) {
         .id_salt("builder_main_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            engines_panel::render_engines_section(ui, state);
+
+            ui.add_space(10.0);
+
             clients_panel::render_clients_section(ui, state);
 
             ui.add_space(10.0);

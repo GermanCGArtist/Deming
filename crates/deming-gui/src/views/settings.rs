@@ -278,6 +278,22 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiState, bridge: &GuiBridge, palett
                     }
                 });
 
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Manhattan Engine Bin:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.settings.manhattan_engine_path)
+                            .desired_width(360.0)
+                            .hint_text("Optional path to manhattan-engine.exe (or MANHATTAN_ENGINE)"),
+                    );
+                    if term_button(ui, palette, "PICK BIN", ButtonTone::Secondary).clicked() {
+                        if let Some(file) = rfd::FileDialog::new().pick_file() {
+                            state.settings.manhattan_engine_path =
+                                file.to_string_lossy().to_string();
+                        }
+                    }
+                });
+
                 ui.add_space(8.0);
 
                 egui::Grid::new("settings_limits_grid")

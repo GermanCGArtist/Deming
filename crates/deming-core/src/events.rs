@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::report::ManhattanRunReport;
 use crate::spec::TestJobSpec;
 
 /// Lifecycle state of an individual client instance during a run.
@@ -171,6 +172,9 @@ pub struct RunManifest {
     pub server_log_path: Option<PathBuf>,
     /// Path to the exported diagnostic bundle archive, if generated.
     pub bundle_path: Option<PathBuf>,
+    /// Structured Manhattan Rust bot, Fleet benchmark, and Suite execution report, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manhattan_report: Option<ManhattanRunReport>,
 }
 
 #[cfg(test)]
