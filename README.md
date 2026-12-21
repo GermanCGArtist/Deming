@@ -78,8 +78,9 @@ crates/
 ├── deming-fetch     # Mojang metadata, loader resolvers, Adoptium Java JRE manager, Modrinth client
 ├── deming-auth      # Microsoft Device-Code OAuth, Xbox Live/XSTS, offline UUID accounts & keystore
 ├── deming-runner    # Windows Job Objects, process scheduler, server/client runners, HWND capture
-├── deming-archive   # Run storage, manifest serialization, log streaming, zip compression & pruning
+├── deming-archive   # Run storage, buffered log writers, manifest serialization, zip compression & pruning
 ├── deming-ipc       # Inter-process communication protocol & server for GUI/CLI/MCP live sync
+├── deming-engine    # Shared test job orchestrator, streaming Manhattan bot supervision & live events
 ├── deming-cli       # Unified CLI tool and stdio MCP server for terminal & AI agent automation
 └── deming-gui       # Native desktop application (egui/eframe) with live dashboard & test builder
 ```
@@ -316,7 +317,18 @@ deming run report <RUN_ID> --format markdown --out report.md
 ```
 
 #### `TestJobSpec` `engines` Schema
-Supported modes are `join-probe`, `fleet-probe`, `lease-probe`, and `worker`. Each engine reserves `ram_mb` (default `256` MiB), connects to an auto-provisioned offline `127.0.0.1` MC `26.3` server on a dynamic port, streams live JSON events to `events.jsonl` / `instances/<id>/latest.log` / Dashboard, and persists structured `manhattan-report.json` + `manhattan-report.md` (also exposed via MCP `get_run_report` and resource `deming://runs/<id>/report`).
+Supported modes are `join-probe`, `fleet-probe`, `lease-probe`, and `worker`. Each engine reserves `ram_mb` (default `256` MiB), connects to an auto-provisioned offline `127.0.0.1` MC `26.3` server on a dynamic port, stream-parses JSON events inline in `O(workers)` memory via `EngineOutputAccumulator`, persists logs through `BufferedRunLogWriter`, and writes structured `manhattan-report.json` + `manhattan-report.md` (also exposed via MCP `get_run_report` and resource `deming://runs/<id>/report`).
+
+---
+
+### 6. High-Scale & LLM-Cheap Foundations
+
+Deming is being evolved to coordinate **thousands of simultaneous Rust clients** across **macOS, Linux, and Windows** with minimal SSD and LLM token overhead. See [docs/scale-architecture.md](docs/scale-architecture.md) for the full design and roadmap.
+
+**Already landed in this branch:**
+- **Buffered persistent log I/O (`deming_archive::BufferedRunLogWriter`):** Keeps `events.jsonl`, `server/latest.log`, and per-instance log handles open with 64 KiB buffers (flushed on state events, every 250 ms, and on shutdown) instead of reopening files on every line.
+- **Streaming engine output parsing (`deming_core::EngineOutputAccumulator`):** Processes `manhattan-engine` JSON events incrementally without retaining raw stdout in memory until exit.
+- **Tier 0–1 log clustering & compact digests (`deming_core::triage`):** Normalizes volatile tokens (`<TS>`, `<UUID>`, `<HEX>`, `<MS>`, `<NUM>`, `<WORKER>`), collapses duplicate lines by FNV-1a `sig_id`, caps retained samples, and renders compact markdown digests for low-token agent inspection.
 
 ---
 

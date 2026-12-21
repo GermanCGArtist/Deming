@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use deming_archive::{apply_retention, RunArchiveWriter};
+use deming_archive::{apply_retention, BufferedRunLogWriter, RunArchiveWriter};
 use deming_auth::AccountStore;
 use deming_core::{
     DemingConfig, EngineGroupReport, InstanceResult, InstanceSpec, InstanceState,
@@ -228,33 +228,58 @@ pub async fn execute_job_with_options(
             .await;
     }
 
-    // Event forwarding task: persists RunEvents to archive, forwards to optional live sink, and broadcasts over IPC.
+    // Event forwarding task: persists RunEvents via persistent buffered handles, forwards to optional live sink, and broadcasts over IPC.
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<RunEvent>();
-    let archive_for_events = Arc::clone(&archive);
+    let base_archive_for_events = {
+        let guard = archive.lock().await;
+        guard.clone()
+    };
     let ipc_for_events = ipc.cloned();
     let live_sink = options.event_tx.clone();
     let run_id_str = run_id.to_string();
     let event_task = tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
-            {
-                let mut writer = archive_for_events.lock().await;
-                let _ = writer.append_event(&event);
-                if let RunEvent::LogLine { source, line, .. } = &event {
-                    if source == "server" {
-                        let _ = writer.append_server_line(line);
+        let mut log_writer = BufferedRunLogWriter::new(base_archive_for_events);
+        let mut flush_tick = tokio::time::interval(Duration::from_millis(250));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut dirty = false;
+
+        loop {
+            tokio::select! {
+                maybe_event = event_rx.recv() => {
+                    let Some(event) = maybe_event else {
+                        break;
+                    };
+                    let _ = log_writer.append_event(&event);
+                    let is_log_line = if let RunEvent::LogLine { source, line, .. } = &event {
+                        if source == "server" {
+                            let _ = log_writer.append_server_line(line);
+                        } else {
+                            let _ = log_writer.append_instance_line(source, line);
+                        }
+                        true
                     } else {
-                        let _ = writer.append_instance_stdout(source, line);
-                        let _ = writer.append_instance_latest_log(source, line);
+                        false
+                    };
+                    if is_log_line {
+                        dirty = true;
+                    } else {
+                        let _ = log_writer.flush_all();
+                        dirty = false;
+                    }
+                    if let Some(ref sink) = live_sink {
+                        let _ = sink.send(event.clone());
+                    }
+                    if let Some(ref client) = ipc_for_events {
+                        let _ = client.publish_event(&run_id_str, event).await;
                     }
                 }
-            }
-            if let Some(ref sink) = live_sink {
-                let _ = sink.send(event.clone());
-            }
-            if let Some(ref client) = ipc_for_events {
-                let _ = client.publish_event(&run_id_str, event).await;
+                _ = flush_tick.tick(), if dirty => {
+                    let _ = log_writer.flush_all();
+                    dirty = false;
+                }
             }
         }
+        let _ = log_writer.flush_all();
     });
 
     // Track live instance PIDs + working dirs for headless IPC RequestScreenshot support.

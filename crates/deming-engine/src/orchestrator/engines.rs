@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use deming_core::{
-    parse_engine_output, AccountRef, EngineGroupReport, EngineMode, EngineSpec, InstanceResult,
-    InstanceState, RunEvent, TestJobSpec,
+    parse_engine_output, AccountRef, EngineGroupReport, EngineMode, EngineOutputAccumulator,
+    EngineSpec, InstanceResult, InstanceState, RunEvent, TestJobSpec,
 };
 use deming_runner::JobHandle;
 use serde_json::Value;
@@ -345,20 +345,15 @@ pub(crate) async fn run(
 
     let tx_out = event_tx.clone();
     let id_out = spec.id.clone();
+    let mut accumulator = EngineOutputAccumulator::new(&spec);
     let stdout_task = tokio::spawn(async move {
-        let mut lines = Vec::new();
         let mut ready_workers = HashSet::new();
         let mut done_workers = HashSet::new();
         let mut chunks_done = 0u64;
         if let Some(out) = stdout_pipe {
             let mut reader = BufReader::new(out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let _ = tx_out.send(RunEvent::LogLine {
-                    run_id,
-                    source: id_out.clone(),
-                    line: line.clone(),
-                    timestamp: Utc::now(),
-                });
+                accumulator.push_line(&line);
                 emit_live_progress(
                     &tx_out,
                     run_id,
@@ -369,18 +364,24 @@ pub(crate) async fn run(
                     &mut done_workers,
                     &mut chunks_done,
                 );
-                lines.push(line);
+                let _ = tx_out.send(RunEvent::LogLine {
+                    run_id,
+                    source: id_out.clone(),
+                    line,
+                    timestamp: Utc::now(),
+                });
             }
         }
-        lines
+        accumulator
     });
 
     let tx_err = event_tx.clone();
     let id_err = spec.id.clone();
     let stderr_log_path = dir.join("stderr.log");
     let stderr_task = tokio::spawn(async move {
-        let mut lines = Vec::new();
-        let mut stderr_file = std::fs::File::create(&stderr_log_path).ok();
+        let mut stderr_file = std::fs::File::create(&stderr_log_path)
+            .ok()
+            .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
         if let Some(err) = stderr_pipe {
             let mut reader = BufReader::new(err).lines();
             while let Ok(Some(line)) = reader.next_line().await {
@@ -390,13 +391,14 @@ pub(crate) async fn run(
                 let _ = tx_err.send(RunEvent::LogLine {
                     run_id,
                     source: id_err.clone(),
-                    line: line.clone(),
+                    line,
                     timestamp: Utc::now(),
                 });
-                lines.push(line);
             }
         }
-        lines
+        if let Some(ref mut f) = stderr_file {
+            let _ = f.flush();
+        }
     });
 
     let mut exit_code: Option<i32> = None;
@@ -443,15 +445,16 @@ pub(crate) async fn run(
 
     abort_link_task.abort();
 
-    let out_lines = stdout_task.await.unwrap_or_default();
-    let _err_lines = stderr_task.await.unwrap_or_default();
-    let output = out_lines.join("\n");
+    let accumulator = stdout_task
+        .await
+        .unwrap_or_else(|_| EngineOutputAccumulator::new(&spec));
+    let _ = stderr_task.await;
 
     let end = Utc::now();
     let duration_ms = (end - start).num_milliseconds().max(0) as u64;
 
     let (group_report, eval_res) =
-        parse_engine_output(&spec, &output, exit_code, Some(duration_ms), process_err);
+        accumulator.finish(exit_code, Some(duration_ms), process_err);
 
     let passed = eval_res.is_ok();
     let reason = eval_res.err();

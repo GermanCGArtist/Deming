@@ -360,6 +360,220 @@ impl ManhattanRunReport {
     }
 }
 
+/// Streaming parser and verifier for JSON-line events emitted by `manhattan-engine`.
+///
+/// Processes lines incrementally in O(workers) memory without buffering raw stdout.
+#[derive(Debug, Clone)]
+pub struct EngineOutputAccumulator {
+    engine_id: String,
+    mode: EngineMode,
+    require_fleet: bool,
+    require_lease: bool,
+    workers: Vec<BotWorkerReport>,
+    index_by_name: HashMap<String, usize>,
+    pending: HashSet<String>,
+    verification_error: Option<String>,
+}
+
+impl EngineOutputAccumulator {
+    /// Creates a new accumulator initialized from an [`EngineSpec`].
+    pub fn new(spec: &EngineSpec) -> Self {
+        let mode = spec.resolved_mode();
+        let require_fleet = spec.effective_require_fleet();
+        let require_lease = spec.effective_require_lease();
+
+        let workers: Vec<BotWorkerReport> = spec
+            .workers
+            .iter()
+            .map(|name| BotWorkerReport {
+                worker: name.clone(),
+                engine_id: spec.id.clone(),
+                mode,
+                ready: false,
+                fleet_welcomed: false,
+                passed: false,
+                lease: None,
+                leases_claimed: 0,
+                chunks_completed: 0,
+                chunks_accepted: 0,
+                suite_cases_run: Vec::new(),
+                error: None,
+            })
+            .collect();
+
+        let index_by_name: HashMap<String, usize> = workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.worker.clone(), i))
+            .collect();
+
+        let pending: HashSet<String> = spec.workers.iter().cloned().collect();
+
+        Self {
+            engine_id: spec.id.clone(),
+            mode,
+            require_fleet,
+            require_lease,
+            workers,
+            index_by_name,
+            pending,
+            verification_error: None,
+        }
+    }
+
+    /// Consumes a single stdout line, updating worker state and verification flags inline.
+    pub fn push_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            return;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        let Some(event_name) = event.get("event").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(worker_name) = event.get("worker").and_then(Value::as_str) else {
+            return;
+        };
+
+        match event_name {
+            "ready" => {
+                if let Some(&idx) = self.index_by_name.get(worker_name) {
+                    self.workers[idx].ready = true;
+                }
+            }
+            "lease_claimed" => {
+                if let Some(&idx) = self.index_by_name.get(worker_name) {
+                    self.workers[idx].leases_claimed =
+                        self.workers[idx].leases_claimed.saturating_add(1);
+                    if let Some(key) = event.get("chunkKey").and_then(Value::as_str) {
+                        self.workers[idx].lease = Some(key.to_string());
+                    }
+                }
+            }
+            "chunk_done" => {
+                if let Some(&idx) = self.index_by_name.get(worker_name) {
+                    self.workers[idx].chunks_completed =
+                        self.workers[idx].chunks_completed.saturating_add(1);
+                    if event.get("accepted").and_then(Value::as_bool) == Some(true) {
+                        self.workers[idx].chunks_accepted =
+                            self.workers[idx].chunks_accepted.saturating_add(1);
+                    }
+                }
+            }
+            "suite_run" => {
+                if let Some(&idx) = self.index_by_name.get(worker_name) {
+                    if let Some(case_id) = event.get("caseId").and_then(Value::as_str) {
+                        self.workers[idx].suite_cases_run.push(case_id.to_string());
+                    }
+                }
+            }
+            "worker_done" => {
+                if let Some(&idx) = self.index_by_name.get(worker_name) {
+                    if let Some(chunks) = event.get("chunks").and_then(Value::as_u64) {
+                        self.workers[idx].chunks_completed =
+                            self.workers[idx].chunks_completed.max(chunks as u32);
+                    }
+                }
+            }
+            "probe_passed" => {
+                let Some(&idx) = self.index_by_name.get(worker_name) else {
+                    if self.verification_error.is_none() {
+                        self.verification_error =
+                            Some(format!("unexpected worker result {worker_name}"));
+                    }
+                    return;
+                };
+                if !self.pending.remove(worker_name) {
+                    let msg = format!("unexpected worker result {worker_name}");
+                    self.workers[idx].error = Some(msg.clone());
+                    if self.verification_error.is_none() {
+                        self.verification_error = Some(msg);
+                    }
+                    return;
+                }
+
+                let lease = event
+                    .get("lease")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(ref l) = lease {
+                    self.workers[idx].lease = Some(l.clone());
+                }
+                let fleet_ok = event.get("fleet").and_then(Value::as_bool) == Some(true);
+                self.workers[idx].fleet_welcomed = fleet_ok;
+                if let Some(chunks) = event.get("chunks").and_then(Value::as_u64) {
+                    self.workers[idx].chunks_completed =
+                        self.workers[idx].chunks_completed.max(chunks as u32);
+                }
+
+                if self.require_lease
+                    && !lease
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("clear/"))
+                {
+                    let msg = "missing worker lease".to_string();
+                    self.workers[idx].error = Some(msg.clone());
+                    if self.verification_error.is_none() {
+                        self.verification_error = Some(msg);
+                    }
+                    return;
+                }
+                if self.require_fleet && !fleet_ok {
+                    let msg = "missing Fleet welcome".to_string();
+                    self.workers[idx].error = Some(msg.clone());
+                    if self.verification_error.is_none() {
+                        self.verification_error = Some(msg);
+                    }
+                    return;
+                }
+                self.workers[idx].passed = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Finalizes the accumulated state into an [`EngineGroupReport`] and pass/fail outcome.
+    pub fn finish(
+        mut self,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
+        error_override: Option<String>,
+    ) -> (EngineGroupReport, Result<(), String>) {
+        if let Some(err) = error_override {
+            self.verification_error = Some(err);
+        }
+
+        if self.verification_error.is_none() && !self.pending.is_empty() {
+            let mut missing: Vec<String> = self.pending.into_iter().collect();
+            missing.sort();
+            for w in &mut self.workers {
+                if missing.contains(&w.worker) && w.error.is_none() {
+                    w.error = Some("missing probe_passed event".to_string());
+                }
+            }
+            self.verification_error = Some(format!("missing worker results: {missing:?}"));
+        }
+
+        let passed = self.verification_error.is_none();
+        let group = EngineGroupReport {
+            engine_id: self.engine_id,
+            mode: self.mode,
+            passed,
+            exit_code,
+            duration_ms,
+            workers: self.workers,
+            reason: self.verification_error.clone(),
+        };
+
+        match self.verification_error {
+            Some(err) => (group, Err(err)),
+            None => (group, Ok(())),
+        }
+    }
+}
+
 /// Parses JSON-line events emitted by `manhattan-engine` and verifies worker completion rules.
 pub fn parse_engine_output(
     spec: &EngineSpec,
@@ -368,173 +582,11 @@ pub fn parse_engine_output(
     duration_ms: Option<u64>,
     error_override: Option<String>,
 ) -> (EngineGroupReport, Result<(), String>) {
-    let mode = spec.resolved_mode();
-    let require_fleet = spec.effective_require_fleet();
-    let require_lease = spec.effective_require_lease();
-
-    let mut workers: Vec<BotWorkerReport> = spec
-        .workers
-        .iter()
-        .map(|name| BotWorkerReport {
-            worker: name.clone(),
-            engine_id: spec.id.clone(),
-            mode,
-            ready: false,
-            fleet_welcomed: false,
-            passed: false,
-            lease: None,
-            leases_claimed: 0,
-            chunks_completed: 0,
-            chunks_accepted: 0,
-            suite_cases_run: Vec::new(),
-            error: None,
-        })
-        .collect();
-
-    let index_by_name: HashMap<String, usize> = workers
-        .iter()
-        .enumerate()
-        .map(|(i, w)| (w.worker.clone(), i))
-        .collect();
-
-    let mut pending: HashSet<String> = spec.workers.iter().cloned().collect();
-    let mut verification_error: Option<String> = error_override;
-
+    let mut acc = EngineOutputAccumulator::new(spec);
     for line in output.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(event_name) = event.get("event").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(worker_name) = event.get("worker").and_then(Value::as_str) else {
-            continue;
-        };
-
-        match event_name {
-            "ready" => {
-                if let Some(&idx) = index_by_name.get(worker_name) {
-                    workers[idx].ready = true;
-                }
-            }
-            "lease_claimed" => {
-                if let Some(&idx) = index_by_name.get(worker_name) {
-                    workers[idx].leases_claimed = workers[idx].leases_claimed.saturating_add(1);
-                    if let Some(key) = event.get("chunkKey").and_then(Value::as_str) {
-                        workers[idx].lease = Some(key.to_string());
-                    }
-                }
-            }
-            "chunk_done" => {
-                if let Some(&idx) = index_by_name.get(worker_name) {
-                    workers[idx].chunks_completed = workers[idx].chunks_completed.saturating_add(1);
-                    if event.get("accepted").and_then(Value::as_bool) == Some(true) {
-                        workers[idx].chunks_accepted =
-                            workers[idx].chunks_accepted.saturating_add(1);
-                    }
-                }
-            }
-            "suite_run" => {
-                if let Some(&idx) = index_by_name.get(worker_name) {
-                    if let Some(case_id) = event.get("caseId").and_then(Value::as_str) {
-                        workers[idx].suite_cases_run.push(case_id.to_string());
-                    }
-                }
-            }
-            "worker_done" => {
-                if let Some(&idx) = index_by_name.get(worker_name) {
-                    if let Some(chunks) = event.get("chunks").and_then(Value::as_u64) {
-                        workers[idx].chunks_completed =
-                            workers[idx].chunks_completed.max(chunks as u32);
-                    }
-                }
-            }
-            "probe_passed" => {
-                let Some(&idx) = index_by_name.get(worker_name) else {
-                    if verification_error.is_none() {
-                        verification_error = Some(format!("unexpected worker result {worker_name}"));
-                    }
-                    continue;
-                };
-                if !pending.remove(worker_name) {
-                    let msg = format!("unexpected worker result {worker_name}");
-                    workers[idx].error = Some(msg.clone());
-                    if verification_error.is_none() {
-                        verification_error = Some(msg);
-                    }
-                    continue;
-                }
-
-                let lease = event
-                    .get("lease")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                if let Some(ref l) = lease {
-                    workers[idx].lease = Some(l.clone());
-                }
-                let fleet_ok = event.get("fleet").and_then(Value::as_bool) == Some(true);
-                workers[idx].fleet_welcomed = fleet_ok;
-                if let Some(chunks) = event.get("chunks").and_then(Value::as_u64) {
-                    workers[idx].chunks_completed =
-                        workers[idx].chunks_completed.max(chunks as u32);
-                }
-
-                if require_lease
-                    && !lease
-                        .as_deref()
-                        .is_some_and(|s| s.starts_with("clear/"))
-                {
-                    let msg = "missing worker lease".to_string();
-                    workers[idx].error = Some(msg.clone());
-                    if verification_error.is_none() {
-                        verification_error = Some(msg);
-                    }
-                    continue;
-                }
-                if require_fleet && !fleet_ok {
-                    let msg = "missing Fleet welcome".to_string();
-                    workers[idx].error = Some(msg.clone());
-                    if verification_error.is_none() {
-                        verification_error = Some(msg);
-                    }
-                    continue;
-                }
-                workers[idx].passed = true;
-            }
-            _ => {}
-        }
+        acc.push_line(line);
     }
-
-    if verification_error.is_none() && !pending.is_empty() {
-        let mut missing: Vec<String> = pending.into_iter().collect();
-        missing.sort();
-        for w in &mut workers {
-            if missing.contains(&w.worker) && w.error.is_none() {
-                w.error = Some("missing probe_passed event".to_string());
-            }
-        }
-        verification_error = Some(format!("missing worker results: {missing:?}"));
-    }
-
-    let passed = verification_error.is_none();
-    let group = EngineGroupReport {
-        engine_id: spec.id.clone(),
-        mode,
-        passed,
-        exit_code,
-        duration_ms,
-        workers,
-        reason: verification_error.clone(),
-    };
-
-    match verification_error {
-        Some(err) => (group, Err(err)),
-        None => (group, Ok(())),
-    }
+    acc.finish(exit_code, duration_ms, error_override)
 }
 
 /// Parses `FLEET_BENCH_RESULT` lines from dedicated server logs.
