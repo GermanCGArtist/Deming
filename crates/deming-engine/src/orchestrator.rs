@@ -27,6 +27,8 @@ use deming_runner::{
     BudgetLimits, BudgetRequest, ClientLaunchConfig, CpuSet, EvaluationContext, LineTap, MachineBudget, ResourceScheduler, ServerExit, ServerHooks,
     ServerLaunchConfig, ServerProcess,
 };
+use deming_core::telemetry::SERVER_PREFIX;
+use deming_store::{Recorder, RunLabel, Store, Watched};
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -174,6 +176,10 @@ pub struct JobExecutionOptions {
     pub on_instance_registered: Option<InstanceRegisteredCallback>,
     /// Starts this server instead of installing one from the job's `server` section.
     pub prepared_server: Option<PreparedServer>,
+    /// Database rows of this run; `None` records it as an ordinary run in the workspace's database.
+    pub recorder: Option<Recorder>,
+    /// Keeps log lines out of `events.jsonl`: they are in the log files anyway.
+    pub short_events: bool,
 }
 
 /// Executes [`execute_job`] while ensuring an IPC endpoint is active in `config.workspace_dir`.
@@ -332,6 +338,19 @@ pub async fn execute_job_with_options(
         }
     }
 
+    let must_record = options.recorder.is_some();
+    let recorder = options.recorder.clone().or_else(|| match Store::open(&config.workspace_dir) {
+        Ok(s) => Some(Recorder::new(s, run_id, RunLabel::default())),
+        Err(e) => {
+            eprintln!("warning: this run is not recorded: {e}");
+            None
+        }
+    });
+    if let Some(r) = &recorder {
+        let dir = archive.lock().await.run_dir().to_path_buf();
+        r.begin(&job.name, &dir, created_at).await;
+    }
+
     let run_started_event = RunEvent::RunStarted {
         run_id,
         job_name: job.name.clone(),
@@ -362,6 +381,7 @@ pub async fn execute_job_with_options(
     let ipc_for_events = ipc.cloned();
     let live_sink = options.event_tx.clone();
     let run_id_str = run_id.to_string();
+    let short_events = options.short_events;
     let event_task = tokio::spawn(async move {
         let mut log_writer = BufferedRunLogWriter::new(base_archive_for_events);
         let mut flush_tick = tokio::time::interval(Duration::from_millis(250));
@@ -374,7 +394,9 @@ pub async fn execute_job_with_options(
                     let Some(event) = maybe_event else {
                         break;
                     };
-                    let _ = log_writer.append_event(&event);
+                    if !(short_events && matches!(event, RunEvent::LogLine { .. })) {
+                        let _ = log_writer.append_event(&event);
+                    }
                     let is_log_line = if let RunEvent::LogLine { source, line, .. } = &event {
                         // client lines take no permit: the surplus is harmless, but must not grow for ever
                         if permits_back.available_permits() < MAX_QUEUED_LOG_LINES {
@@ -515,9 +537,13 @@ pub async fn execute_job_with_options(
         BRIDGE_PROPERTIES.iter().any(|k| srv.server_properties.contains_key(*k))
     });
     let (tap_tx, mut tap_rx) = mpsc::channel::<String>(1024);
+    let server_recorder = recorder.clone();
     let server_output_task = tokio::spawn(async move {
         let mut acc = ServerOutputAccumulator::default();
         while let Some(line) = tap_rx.recv().await {
+            if let Some(r) = &server_recorder {
+                r.server_line(&line).await;
+            }
             acc.push_line(&line);
         }
         acc
@@ -648,11 +674,18 @@ pub async fn execute_job_with_options(
             }
             let writer = archive.lock().await;
             let _ = writer.write_manifest(&manifest);
+            if let Some(r) = &recorder {
+                let _ = r.finish(&manifest).await;
+            }
             return Err(e);
         }
     };
 
     drop(tap_tx);
+    let server_watch = recorder
+        .as_ref()
+        .zip(server_process.as_ref().and_then(ServerProcess::pid))
+        .map(|(r, pid)| r.watch("server", pid));
     let (server_exit, server_end) = match &server_process {
         Some(p) => (Some(p.exited()), Some(p.end_line())),
         None => (None, None),
@@ -723,6 +756,7 @@ pub async fn execute_job_with_options(
                 stop: stop_rx.clone(),
                 event_tx: tx_clone,
                 log_permits: Some(Arc::clone(&log_permits)),
+                recorder: recorder.clone(),
                 on_registered: on_inst_cb,
             };
             join_set.spawn(async move {
@@ -745,6 +779,7 @@ pub async fn execute_job_with_options(
         let on_inst_cb = options.on_instance_registered.clone();
         let pids_clone = Arc::clone(&live_pids);
         let cpus_clone = client_cpus.clone();
+        let recorder = recorder.clone();
 
         join_set.spawn(async move {
             TaskOutcome::Client(
@@ -763,6 +798,7 @@ pub async fn execute_job_with_options(
                     on_inst_cb,
                     pids_clone,
                     cpus_clone,
+                    recorder,
                 )
                 .await,
             )
@@ -864,6 +900,7 @@ pub async fn execute_job_with_options(
     if let Some(srv_arc) = server_handle {
         let mut srv = srv_arc.lock().await;
         let srv_exit = srv.shutdown(SERVER_STOP_TIMEOUT).await.ok().flatten();
+        drop(server_watch);
         let srv_logs = srv.logs();
         if let Some(server_spec) = &job.server {
             if let Some(rule) = &server_spec.test_rule {
@@ -958,6 +995,14 @@ pub async fn execute_job_with_options(
             writer
                 .write_manhattan_report(report, &manifest.job_name, manifest.status)
                 .context("failed to write Manhattan run report")?;
+        }
+    }
+
+    if let Some(r) = &recorder {
+        match r.finish(&manifest).await {
+            Err(e) if must_record => return Err(e).context("the run is not fully recorded"),
+            Err(e) => eprintln!("warning: the run is not fully recorded: {e}"),
+            Ok(()) => {}
         }
     }
 
@@ -1075,7 +1120,7 @@ async fn install_server(
 
 /// Server log lines worth parsing.
 fn is_result_line(line: &str) -> bool {
-    ["SUITE_", "REAL_", "FLEET_BENCH_RESULT"].iter().any(|m| line.contains(m))
+    ["SUITE_", "REAL_", "FLEET_BENCH_RESULT", SERVER_PREFIX].iter().any(|m| line.contains(m))
 }
 
 /// The future's value, or never when there is none.
@@ -1169,6 +1214,7 @@ async fn run_single_instance(
     on_instance_registered: Option<InstanceRegisteredCallback>,
     live_pids: Arc<Mutex<HashMap<String, (u32, PathBuf)>>>,
     cpu_pool: Option<Arc<std::sync::Mutex<CpuSet>>>,
+    recorder: Option<Recorder>,
 ) -> InstanceResult {
     let instance_dir = match &inst.game_dir {
         Some(dir) => dir.clone(),
@@ -1321,6 +1367,8 @@ async fn run_single_instance(
         let pid_tx = event_tx.clone();
         let pid_inst_id = inst.id.clone();
         let pids_for_cb = Arc::clone(&live_pids);
+        let watched: Arc<std::sync::Mutex<Option<Watched>>> = Arc::default();
+        let (watch_slot, watch_recorder) = (Arc::clone(&watched), recorder.clone());
         let dir_for_cb = instance_dir.clone();
 
         let launch_cfg = ClientLaunchConfig {
@@ -1346,6 +1394,9 @@ async fn run_single_instance(
             extra_jvm_args: strip_unexpanded_mojang_args(&profile.jvm_args),
             extra_game_args: strip_unexpanded_mojang_args(&profile.game_args),
             on_pid: Some(Arc::new(move |pid| {
+                if let (Some(r), Ok(mut slot)) = (&watch_recorder, watch_slot.lock()) {
+                    *slot = Some(r.watch(&pid_inst_id, pid));
+                }
                 let p_ref = Arc::clone(&pids_for_cb);
                 let id_c = pid_inst_id.clone();
                 let dir_c = dir_for_cb.clone();
@@ -1362,7 +1413,9 @@ async fn run_single_instance(
             })),
         };
 
-        let outcome = match run_client(launch_cfg, &inst_abort, Some(event_tx.clone())).await {
+        let ended = run_client(launch_cfg, &inst_abort, Some(event_tx.clone())).await;
+        drop(watched.lock().map(|mut w| w.take()));
+        let outcome = match ended {
             Ok(o) => {
                 live_pids.lock().await.remove(&inst.id);
                 o

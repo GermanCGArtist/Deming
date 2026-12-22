@@ -14,6 +14,7 @@ use deming_core::{
 use deming_engine::world::ensure_disk_space;
 use deming_engine::{execute_job_with_options, JobExecutionOptions, PreparedServer};
 use deming_runner::AbortHandle;
+use deming_store::{Recorder, RunLabel, Store};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -72,11 +73,12 @@ pub struct Lab {
     pub dir: PathBuf,
     pub temp: PathBuf,
     config: DemingConfig,
+    store: Store,
     kept_bytes: Mutex<u64>,
 }
 
 impl Lab {
-    pub fn new(config: &DemingConfig, spec: ExperimentSpec, pins: Pins, dir: PathBuf) -> Self {
+    pub fn new(config: &DemingConfig, spec: ExperimentSpec, pins: Pins, dir: PathBuf, store: Store) -> Self {
         let mut own = config.clone();
         // runs of cells live in the experiment, beyond the reach of the workspace's run retention
         own.workspace_dir = dir.clone();
@@ -91,7 +93,7 @@ impl Lab {
             .flatten()
             .filter_map(|e| Some(folder_bytes(&e.ok()?.path().join("server").join("world"))))
             .sum();
-        Self { spec, pins, dir, temp, config: own, kept_bytes: Mutex::new(kept) }
+        Self { spec, pins, dir, temp, config: own, store, kept_bytes: Mutex::new(kept) }
     }
 
     /// Folder of one attempt.
@@ -281,11 +283,13 @@ pub fn folder_bytes(dir: &Path) -> u64 {
 }
 
 /// Runs one attempt at a cell. Every failure is an outcome: an error in one cell must not end the experiment.
-pub async fn run_cell(lab: &Arc<Lab>, cell: &Cell, attempt: u32, abort: Arc<AbortHandle>) -> CellOutcome {
+///
+/// `cell_id` is the cell's row in the database.
+pub async fn run_cell(lab: &Arc<Lab>, cell: &Cell, cell_id: Option<i64>, attempt: u32, abort: Arc<AbortHandle>) -> CellOutcome {
     let run_id = Uuid::new_v4();
     let start = Instant::now();
     let dir = lab.cell_dir(cell, attempt);
-    let result = execute(lab, cell, &dir, run_id, &abort).await;
+    let result = execute(lab, cell, &dir, run_id, RunLabel { cell_id, attempt: Some(attempt) }, &abort).await;
     let wall_ms = start.elapsed().as_millis() as u64;
     let (status, reason, manifest) = match result {
         Err(_) if abort.is_aborted() => (CellStatus::Aborted, None, None),
@@ -317,6 +321,7 @@ async fn execute(
     cell: &Cell,
     dir: &Path,
     run_id: Uuid,
+    label: RunLabel,
     abort: &Arc<AbortHandle>,
 ) -> Result<RunManifest> {
     let (lab2, cell2, dir2) = (Arc::clone(lab), cell.clone(), dir.to_path_buf());
@@ -334,6 +339,8 @@ async fn execute(
     .await??;
     let options = JobExecutionOptions {
         run_id: Some(run_id),
+        recorder: Some(Recorder::new(lab.store.clone(), run_id, label)),
+        short_events: true,
         prepared_server: Some(PreparedServer {
             dir: Some(dir.join("server")),
             java_exe: lab.pins.java.path.clone(),

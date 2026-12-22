@@ -23,5 +23,6 @@ deming-core = { path = "../deming-core" }
 deming-engine = { path = "../deming-engine" }
 deming-experiment = { path = "../deming-experiment" }
 deming-runner = { path = "../deming-runner" }
+deming-store = { path = "../deming-store" }
 tokio = { workspace = true }
 uuid = { workspace = true }

@@ -7,6 +7,7 @@ pub mod lockfile;
 pub mod report;
 pub mod spec;
 pub mod suite_plan;
+pub mod telemetry;
 pub mod triage;
 
 pub use config::{CpuPolicy, DemingConfig, GlobalResourceLimits, ProcessPriority, RetentionPolicy};

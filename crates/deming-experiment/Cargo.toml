@@ -12,6 +12,7 @@ deming-core = { path = "../deming-core" }
 deming-engine = { path = "../deming-engine" }
 deming-fetch = { path = "../deming-fetch" }
 deming-runner = { path = "../deming-runner" }
+deming-store = { path = "../deming-store" }
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

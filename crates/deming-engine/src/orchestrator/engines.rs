@@ -197,6 +197,7 @@ pub(crate) struct EngineRun {
     pub stop: watch::Receiver<Option<EngineStop>>,
     pub event_tx: mpsc::UnboundedSender<RunEvent>,
     pub log_permits: Option<Arc<Semaphore>>,
+    pub recorder: Option<Recorder>,
     pub on_registered: Option<InstanceRegisteredCallback>,
 }
 
@@ -261,7 +262,11 @@ impl EngineRun {
         while let Some(line) = next_line(&mut reader, &mut raw).await {
             let trimmed = line.trim();
             if trimmed.starts_with('{') {
-                if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+                let event = serde_json::from_str::<Value>(trimmed).ok();
+                if let Some(r) = &self.recorder {
+                    r.engine_line(&self.spec.id, trimmed, event.as_ref()).await;
+                }
+                if let Some(event) = event {
                     out.acc.push_event(&event);
                     out.progress.push(self, &event);
                 }
@@ -320,6 +325,8 @@ impl EngineRun {
                 None => format!("running {}", self.spec.resolved_mode().as_cli_arg()),
             },
         );
+
+        let _watch = self.recorder.as_ref().zip(child.id()).map(|(r, pid)| r.watch(&self.spec.id, pid));
 
         let stdout = child.stdout.take().context("Engine stdout is not piped")?;
         let stderr = child.stderr.take().context("Engine stderr is not piped")?;
@@ -732,6 +739,7 @@ mod tests {
             stop,
             event_tx: tx,
             log_permits: None,
+            recorder: None,
             on_registered: None,
         }
         .run()

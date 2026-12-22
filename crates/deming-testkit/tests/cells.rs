@@ -9,21 +9,26 @@ use common::Lab as TestLab;
 use deming_core::CpuPolicy;
 use deming_experiment::{expand, provision, run_cell, Cell, CellOutcome, CellStatus, ExperimentSpec, Lab, Side, Work};
 use deming_runner::AbortHandle;
+use deming_store::Store;
 use serde_json::json;
+
+fn store(t: &TestLab) -> Store {
+    Store::open(&t.config.workspace_dir).unwrap()
+}
 
 async fn lab(t: &TestLab, spec: serde_json::Value) -> (Arc<Lab>, Vec<Cell>) {
     t.experiment_files();
     let spec = ExperimentSpec::load(&t.write_spec(&spec)).unwrap();
     let cells = expand(&spec).unwrap();
     let pins = provision(&t.config, &spec, &cells, &|_| {}).await.unwrap();
-    (Arc::new(Lab::new(&t.config, spec, pins, t.root.join("ws/experiments/e"))), cells)
+    (Arc::new(Lab::new(&t.config, spec, pins, t.root.join("ws/experiments/e"), store(t))), cells)
 }
 
 async fn run_all(lab: &Arc<Lab>, cells: &[Cell]) -> Vec<CellOutcome> {
     let mut set = tokio::task::JoinSet::new();
     for c in cells.iter().cloned() {
         let lab = Arc::clone(lab);
-        set.spawn(async move { (c.index, run_cell(&lab, &c, 1, Arc::new(AbortHandle::new())).await) });
+        set.spawn(async move { (c.index, run_cell(&lab, &c, None, 1, Arc::new(AbortHandle::new())).await) });
     }
     let mut out = set.join_all().await;
     out.sort_by_key(|o| o.0);
@@ -82,7 +87,7 @@ async fn failed_worlds_are_kept_up_to_a_limit() {
 
     let mut spec = lab.spec.clone();
     spec.limits.kept_worlds_mb = 0;
-    let strict = Arc::new(Lab::new(&t.config, spec, lab.pins.clone(), t.root.join("ws/experiments/f")));
+    let strict = Arc::new(Lab::new(&t.config, spec, lab.pins.clone(), t.root.join("ws/experiments/f"), store(&t)));
     let out = run_all(&strict, &cells[..1]).await;
     assert!(!out[0].world_kept);
 }
@@ -94,7 +99,7 @@ async fn a_changed_world_stops_the_cell() {
         {"kind": "real_job", "id": "j", "project": "job.mproj", "world": {"folder": {"path": "world"}}, "start": "1 2 3"}]}));
     let (lab, cells) = lab(&t, spec).await;
     std::fs::write(t.root.join("world/region/r.0.0.mca"), "somebody played here").unwrap();
-    let out = run_cell(&lab, &cells[0], 1, Arc::new(AbortHandle::new())).await;
+    let out = run_cell(&lab, &cells[0], None, 1, Arc::new(AbortHandle::new())).await;
     assert_eq!(out.status, CellStatus::Infra);
     assert!(out.reason.unwrap().contains("changed since"));
 }
@@ -107,7 +112,7 @@ async fn a_crash_is_infrastructure_and_pinned_cells_get_their_own_cpus() {
     let (lab, cells) = lab(&t, spec).await;
     let mut spec = lab.spec.clone();
     spec.limits.cpu_policy = CpuPolicy::Disjoint;
-    let lab = Arc::new(Lab::new(&t.config, spec, lab.pins.clone(), lab.dir.clone()));
+    let lab = Arc::new(Lab::new(&t.config, spec, lab.pins.clone(), lab.dir.clone(), store(&t)));
     let out = run_all(&lab, &cells).await;
     let mut status: Vec<_> = out.iter().map(|o| o.status.as_str()).collect();
     status.sort_unstable();

@@ -1,0 +1,16 @@
+[package]
+name = "deming-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite history of runs, measurements and experiments."
+
+[dependencies]
+chrono = { workspace = true }
+deming-core = { path = "../deming-core" }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
