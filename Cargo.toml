@@ -10,6 +10,7 @@ members = [
     "crates/deming-engine",
     "crates/deming-cli",
     "crates/deming-gui",
+    "crates/deming-experiment",
     "crates/deming-testkit",
 ]
 
@@ -43,3 +44,4 @@ sha2 = "0.10"
 hex = "0.4"
 dirs = "6"
 toml = "0.8"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }

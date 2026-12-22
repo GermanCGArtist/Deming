@@ -3,15 +3,18 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod budget;
 pub mod client;
 pub mod cpu;
 pub mod evaluator;
 pub mod log_buffer;
+pub mod machine;
 pub mod scheduler;
 pub mod screenshot;
 pub mod server;
 pub mod win_job;
 
+pub use budget::{BudgetLimits, BudgetRequest, MachineBudget, Reservation};
 pub use client::{
     build_connect_args, ensure_default_options_txt, rule_supports_early_completion, run_client,
     strip_mojang_placeholders, supports_quick_play, ClientLaunchConfig, ClientRunOutcome,

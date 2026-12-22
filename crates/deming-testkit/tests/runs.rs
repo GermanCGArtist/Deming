@@ -140,3 +140,49 @@ async fn a_noisy_log_loses_no_result() {
     let log = lab.config.runs_dir().join(lab.run_dir_name(m.run_id)).join("server/latest.log");
     assert!(std::fs::read_to_string(log).unwrap().lines().count() > 60_000);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_gets_its_own_copy_of_the_world() {
+    let lab = Lab::new("world");
+    let src = lab.root.join("src");
+    std::fs::create_dir_all(src.join("region")).unwrap();
+    std::fs::write(src.join("level.dat"), "level").unwrap();
+    std::fs::write(src.join("region/r.0.0.mca"), "original").unwrap();
+    std::fs::write(src.join("manhattan-fleet.json"), "old job").unwrap();
+    let mut job = lab.suite_job(&[], &[]);
+    job.server.as_mut().unwrap().world =
+        Some(deming_core::WorldSource::Folder { path: src.clone(), exclude: vec!["manhattan-fleet".into()] });
+    let (a, b) = tokio::join!(lab.run(&job), lab.run(&job));
+    for m in [a.unwrap(), b.unwrap()] {
+        assert_eq!(m.status, RunStatus::Passed);
+        let world = lab.config.servers_dir().join(m.run_id.to_string()).join("world");
+        let region = std::fs::read_to_string(world.join("region/r.0.0.mca")).unwrap();
+        assert!(region.starts_with("original"), "{region}");
+        assert!(region.contains("written by"));
+        assert!(!world.join("manhattan-fleet.json").exists());
+    }
+    assert_eq!(std::fs::read_to_string(src.join("region/r.0.0.mca")).unwrap(), "original");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_beyond_the_ram_limit_is_refused_before_anything_starts() {
+    let mut lab = Lab::new("ram");
+    lab.config.global_limits.max_total_ram_mb = 700; // the server alone would fit
+    let err = lab.run(&lab.suite_job(&[], &[])).await.unwrap_err();
+    assert!(format!("{err:#}").contains("max_total_ram_mb"), "{err:#}");
+    assert!(!lab.pids().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_wait_for_each_others_ram_and_cpus() {
+    let mut lab = Lab::new("queue");
+    lab.config.global_limits.max_total_ram_mb = 1000; // one job needs 512 + 256
+    lab.config.global_limits.cpu_policy = deming_core::CpuPolicy::Disjoint;
+    let job = lab.suite_job(&[("FAKE_CASE_MS", "150")], &[]);
+    let (a, b) = tokio::join!(lab.run(&job), lab.run(&job));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!((a.status, b.status), (RunStatus::Passed, RunStatus::Passed));
+    let span = |m: &deming_core::RunManifest| (m.instances[0].started_at.unwrap(), m.instances[0].finished_at.unwrap());
+    let ((a0, a1), (b0, b1)) = (span(&a), span(&b));
+    assert!(a1 <= b0 || b1 <= a0, "the runs overlapped: {a0}..{a1} and {b0}..{b1}");
+}

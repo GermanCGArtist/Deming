@@ -12,7 +12,7 @@ use chrono::Utc;
 use deming_archive::{apply_retention, BufferedRunLogWriter, RunArchiveWriter};
 use deming_auth::AccountStore;
 use deming_core::{
-    is_server_end_line, DemingConfig, EngineGroupReport, FailureKind, InstanceResult, InstanceSpec,
+    is_server_end_line, CpuPolicy, DemingConfig, EngineGroupReport, FailureKind, InstanceResult, InstanceSpec,
     InstanceState, ManhattanRunReport, RunEvent, RunManifest, RunStatus, ServerOutputAccumulator, ServerSpec,
     TestCompletionRule, TestJobSpec,
 };
@@ -23,8 +23,8 @@ use deming_fetch::{
 };
 use deming_ipc::{IpcClient, IpcMessage, IpcServer};
 use deming_runner::{
-    capture_instance_screenshot, evaluate_rule, index_screenshots, run_client, AbortHandle,
-    ClientLaunchConfig, CpuSet, EvaluationContext, LineTap, ResourceScheduler, ServerExit, ServerHooks,
+    budget::Reservation, capture_instance_screenshot, evaluate_rule, index_screenshots, run_client, AbortHandle,
+    BudgetLimits, BudgetRequest, ClientLaunchConfig, CpuSet, EvaluationContext, LineTap, MachineBudget, ResourceScheduler, ServerExit, ServerHooks,
     ServerLaunchConfig, ServerProcess,
 };
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
@@ -32,6 +32,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use self::engines::{EngineRun, EngineStop};
+use crate::world::prepare_world;
 use crate::helpers::{
     emit_instance_state, fail_result, make_progress_callback, resolve_account_token,
     strip_unexpanded_mojang_args,
@@ -54,6 +55,91 @@ fn is_bridge_failure(line: &str) -> bool {
     ["[Suite] cannot read batch", "[Real] cannot read project", "[SuiteBridge] Failed to load manifest"]
         .iter()
         .any(|m| line.contains(m))
+}
+
+/// RAM and CPUs of all processes of one job. They are reserved together, before the first process starts.
+struct JobNeeds {
+    request: BudgetRequest,
+    client_ram_mb: u64,
+}
+
+/// What a job was granted, split over its processes. Dropping it gives everything back.
+struct JobShare {
+    _reservation: Reservation,
+    client_ram_mb: u64,
+    server_cpus: Option<CpuSet>,
+    engine_cpus: HashMap<String, CpuSet>,
+    client_cpus: Option<CpuSet>,
+}
+
+impl JobNeeds {
+    fn of(config: &DemingConfig, job: &TestJobSpec) -> Self {
+        let limits = &config.global_limits;
+        let cores = |c: Option<usize>| c.unwrap_or(limits.default_cpu_cores_per_instance).max(1);
+        let ram = |r: Option<u64>| r.unwrap_or(limits.default_instance_ram_mb);
+
+        let server_ram = job.server.as_ref().map_or(0, |s| ram(s.ram_mb));
+        let engine_ram: u64 = job.engines.iter().map(|e| e.effective_ram_mb()).sum();
+        // as many clients at once as the limits allow: the rest wait for their turn within the job
+        let mut client_rams: Vec<u64> = job.instances.iter().map(|i| ram(i.ram_mb)).collect();
+        client_rams.sort_unstable_by(|a, b| b.cmp(a));
+        let largest = client_rams.first().copied().unwrap_or(0);
+        let at_once: u64 = client_rams.iter().take(limits.max_concurrent_instances).sum();
+        let left = limits.max_total_ram_mb.saturating_sub(server_ram + engine_ram);
+        let client_ram_mb = at_once.min(left).max(largest);
+
+        let mut client_cores: Vec<usize> = job.instances.iter().map(|i| cores(i.cpu_cores)).collect();
+        client_cores.sort_unstable_by(|a, b| b.cmp(a));
+        let cpus = job.server.as_ref().map_or(0, |s| cores(s.cpu_cores))
+            + job.engines.iter().map(|e| cores(e.cpu_cores)).sum::<usize>()
+            + client_cores.iter().take(limits.max_concurrent_instances).sum::<usize>();
+        Self {
+            request: BudgetRequest {
+                label: job.name.clone(),
+                ram_mb: server_ram + engine_ram + client_ram_mb,
+                cpus,
+                pin: limits.cpu_policy == CpuPolicy::Disjoint,
+            },
+            client_ram_mb,
+        }
+    }
+
+    fn split(&self, config: &DemingConfig, job: &TestJobSpec, reservation: Reservation) -> JobShare {
+        let cores = |c: Option<usize>| c.unwrap_or(config.global_limits.default_cpu_cores_per_instance).max(1);
+        let mut pool = reservation.cpus().cloned();
+        let mut take = |n: usize| pool.as_mut().map(|p| p.take(n)).filter(|s| !s.is_empty());
+        let server_cpus = job.server.as_ref().and_then(|s| take(cores(s.cpu_cores)));
+        let engine_cpus =
+            job.engines.iter().filter_map(|e| Some((e.id.clone(), take(cores(e.cpu_cores))?))).collect();
+        JobShare {
+            client_ram_mb: self.client_ram_mb,
+            server_cpus,
+            engine_cpus,
+            client_cpus: pool.filter(|p| !p.is_empty()),
+            _reservation: reservation,
+        }
+    }
+}
+
+/// CPUs one client holds while it runs.
+struct PinnedCpus {
+    pool: Arc<std::sync::Mutex<CpuSet>>,
+    cpus: CpuSet,
+}
+
+impl PinnedCpus {
+    fn take(pool: &Arc<std::sync::Mutex<CpuSet>>, n: usize) -> Option<Self> {
+        let cpus = pool.lock().ok()?.take(n.max(1));
+        (!cpus.is_empty()).then(|| Self { pool: Arc::clone(pool), cpus })
+    }
+}
+
+impl Drop for PinnedCpus {
+    fn drop(&mut self) {
+        if let Ok(mut p) = self.pool.lock() {
+            p.give_back(&self.cpus);
+        }
+    }
 }
 
 /// Callback invoked once a run's [`RunArchiveWriter`] directory has been created.
@@ -421,6 +507,7 @@ pub async fn execute_job_with_options(
         modrinth: ModrinthClient,
         server_process: Option<ServerProcess>,
         connect_target: Option<(String, u16)>,
+        share: JobShare,
     }
 
     // A Manhattan bridge prints a line when its work is over; other servers run until their clients are done.
@@ -448,7 +535,27 @@ pub async fn execute_job_with_options(
         let mut server_process: Option<ServerProcess> = None;
         let mut connect_target: Option<(String, u16)> = None;
 
+        let needs = JobNeeds::of(config, job);
+        let budget = MachineBudget::shared(BudgetLimits::from_config(&config.global_limits));
+        budget.check(&needs.request)?;
+        let reserve = || async {
+            let waiting = |why: &str| {
+                let _ = event_tx.send(RunEvent::Progress {
+                    timestamp: Utc::now(),
+                    run_id: run_id.to_string(),
+                    instance_id: None,
+                    phase: "waiting_for_budget".to_string(),
+                    completed: 0,
+                    total: 0,
+                    message: Some(why.to_string()),
+                });
+            };
+            anyhow::Ok(needs.split(config, job, budget.reserve(needs.request.clone(), &abort, waiting).await?))
+        };
+        let share;
+
         if let Some(server_spec) = &job.server {
+            let mut server_spec = server_spec.clone();
             tokio::fs::create_dir_all(&server_dir).await?;
 
             let ram_mb = server_spec
@@ -457,10 +564,22 @@ pub async fn execute_job_with_options(
             let prepared = match &options.prepared_server {
                 Some(p) => p.clone(),
                 None => {
-                    install_server(config, run_id, server_spec, ram_mb, &server_dir, &modrinth, &event_tx).await?
+                    install_server(config, run_id, &server_spec, ram_mb, &server_dir, &modrinth, &event_tx).await?
                 }
             };
 
+            if server_spec.world.is_some() {
+                let (dir, cache) = (server_dir.clone(), config.cache_dir());
+                server_spec = tokio::task::spawn_blocking(move || {
+                    prepare_world(&mut server_spec, &dir, &cache).map(|()| server_spec)
+                })
+                .await?
+                .context("failed to prepare the server's world")?;
+            }
+
+            share = reserve().await?;
+            let priority = server_spec.priority.unwrap_or(config.global_limits.process_priority);
+            let auto_connect = server_spec.auto_connect_clients;
             let server_cfg = ServerLaunchConfig {
                 run_id,
                 java_exe: prepared.java_exe,
@@ -468,14 +587,10 @@ pub async fn execute_job_with_options(
                 server_jar: prepared.server_jar,
                 jvm_args: prepared.jvm_args,
                 program_args: prepared.program_args,
-                spec: server_spec.clone(),
+                spec: server_spec,
                 ram_mb,
-                cpus: Some(CpuSet::new(
-                    0..server_spec
-                        .cpu_cores
-                        .unwrap_or(config.global_limits.default_cpu_cores_per_instance),
-                )),
-                priority: server_spec.priority.unwrap_or(config.global_limits.process_priority),
+                cpus: share.server_cpus.clone(),
+                priority,
                 startup_timeout_secs: job.timeout_secs.max(30),
                 hooks: ServerHooks {
                     is_end_line: bridge_job.then_some(is_server_end_line as fn(&str) -> bool),
@@ -489,16 +604,19 @@ pub async fn execute_job_with_options(
                 .await
                 .context("failed to start dedicated server")?;
             let port = proc.port();
-            if server_spec.auto_connect_clients {
+            if auto_connect {
                 connect_target = Some(("127.0.0.1".to_string(), port));
             }
             server_process = Some(proc);
+        } else {
+            share = reserve().await?;
         }
 
         Ok(PrepState {
             modrinth,
             server_process,
             connect_target,
+            share,
         })
     }
     .await;
@@ -507,6 +625,7 @@ pub async fn execute_job_with_options(
         modrinth,
         server_process,
         connect_target,
+        mut share,
     } = match prep_result {
         Ok(vals) => vals,
         Err(e) => {
@@ -564,7 +683,11 @@ pub async fn execute_job_with_options(
             let _ = clients.abort();
         })
     };
-    let scheduler = Arc::new(ResourceScheduler::from_limits(&config.global_limits));
+    let scheduler = Arc::new(ResourceScheduler::new(
+        share.client_ram_mb,
+        config.global_limits.max_concurrent_instances,
+    ));
+    let client_cpus = share.client_cpus.take().map(|c| Arc::new(std::sync::Mutex::new(c)));
     enum TaskOutcome {
         Client(InstanceResult),
         Engine(InstanceResult, EngineGroupReport),
@@ -583,21 +706,19 @@ pub async fn execute_job_with_options(
                 .cloned()
                 .context("missing validated Manhattan Engine binary path")?;
             let root_clone = instances_root.clone();
-            let scheduler_clone = Arc::clone(&scheduler);
             let abort_clone = Arc::clone(&abort);
             let tx_clone = event_tx.clone();
             let on_inst_cb = options.on_instance_registered.clone();
             let timeout_secs = job.timeout_secs;
-            let cores = engine.cpu_cores.unwrap_or(config.global_limits.default_cpu_cores_per_instance);
             let run = EngineRun {
                 run_id,
                 priority: engine.priority.unwrap_or(config.global_limits.process_priority),
+                cpus: share.engine_cpus.remove(&engine.id),
                 spec: engine,
                 binary,
                 port,
                 instances_root: root_clone,
                 timeout_secs,
-                cpus: Some(CpuSet::new(0..cores)),
                 abort: abort_clone,
                 stop: stop_rx.clone(),
                 event_tx: tx_clone,
@@ -605,7 +726,6 @@ pub async fn execute_job_with_options(
                 on_registered: on_inst_cb,
             };
             join_set.spawn(async move {
-                let _permit = scheduler_clone.acquire(run.spec.effective_ram_mb(), Some(&run.abort)).await;
                 let (res, report) = run.run().await;
                 TaskOutcome::Engine(res, report)
             });
@@ -624,6 +744,7 @@ pub async fn execute_job_with_options(
         let timeout_secs = job.timeout_secs;
         let on_inst_cb = options.on_instance_registered.clone();
         let pids_clone = Arc::clone(&live_pids);
+        let cpus_clone = client_cpus.clone();
 
         join_set.spawn(async move {
             TaskOutcome::Client(
@@ -641,6 +762,7 @@ pub async fn execute_job_with_options(
                     store_clone,
                     on_inst_cb,
                     pids_clone,
+                    cpus_clone,
                 )
                 .await,
             )
@@ -1046,6 +1168,7 @@ async fn run_single_instance(
     account_store: AccountStore,
     on_instance_registered: Option<InstanceRegisteredCallback>,
     live_pids: Arc<Mutex<HashMap<String, (u32, PathBuf)>>>,
+    cpu_pool: Option<Arc<std::sync::Mutex<CpuSet>>>,
 ) -> InstanceResult {
     let instance_dir = match &inst.game_dir {
         Some(dir) => dir.clone(),
@@ -1192,6 +1315,9 @@ async fn run_single_instance(
             }
         };
 
+        let cores = inst.cpu_cores.unwrap_or(config.global_limits.default_cpu_cores_per_instance);
+        let pinned = cpu_pool.as_ref().and_then(|pool| PinnedCpus::take(pool, cores));
+
         let pid_tx = event_tx.clone();
         let pid_inst_id = inst.id.clone();
         let pids_for_cb = Arc::clone(&live_pids);
@@ -1213,9 +1339,7 @@ async fn run_single_instance(
             asset_index: Some(profile.asset_index.clone()),
             access_token: access_token.clone(),
             ram_mb,
-            cpus: Some(CpuSet::new(
-                0..inst.cpu_cores.unwrap_or(config.global_limits.default_cpu_cores_per_instance),
-            )),
+            cpus: pinned.as_ref().map(|p| p.cpus.clone()),
             priority: config.global_limits.process_priority,
             connect_server: connect_server.clone(),
             timeout_secs,

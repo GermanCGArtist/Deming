@@ -2,6 +2,7 @@
 
 pub mod helpers;
 pub mod orchestrator;
+pub mod world;
 
 pub use helpers::{
     default_config_path, make_progress_callback, resolve_account_token,

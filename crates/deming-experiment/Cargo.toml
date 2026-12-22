@@ -1,0 +1,21 @@
+[package]
+name = "deming-experiment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A/B experiments with Manhattan's Rust bots on many isolated servers."
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+deming-core = { path = "../deming-core" }
+deming-engine = { path = "../deming-engine" }
+deming-fetch = { path = "../deming-fetch" }
+deming-runner = { path = "../deming-runner" }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }

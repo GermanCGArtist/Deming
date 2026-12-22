@@ -284,8 +284,7 @@ impl EngineDraft {
             } else {
                 None
             },
-            env: BTreeMap::new(),
-            ..EngineSpec::default()
+            ..self.kept.as_deref().cloned().unwrap_or_default()
         })
     }
 
@@ -306,6 +305,7 @@ impl EngineDraft {
             ram_mb: spec.ram_mb.unwrap_or(256),
             worker_timeout_secs: spec.worker_timeout_secs.unwrap_or(420),
             use_worker_timeout: spec.worker_timeout_secs.is_some(),
+            kept: Some(Box::new(spec.clone())),
         }
     }
 }
@@ -363,7 +363,7 @@ impl ServerDraft {
             },
             on_ready_commands: self.on_ready_commands.clone(),
             test_rule,
-            ..ServerSpec::default()
+            ..self.kept.as_deref().cloned().unwrap_or_default()
         }))
     }
 
@@ -393,6 +393,7 @@ impl ServerDraft {
                     properties_text: props,
                     on_ready_commands: s.on_ready_commands.clone(),
                     test_rule: s.test_rule.as_ref().map(CompletionRuleDraft::from_rule),
+                    kept: Some(Box::new(s.clone())),
                 }
             }
         }
@@ -595,6 +596,7 @@ mod tests {
                 ram_mb: Some(4096),
                 on_ready_commands: vec![],
                 test_rule: None,
+                jvm_args: vec!["-XX:+UseZGC".to_string()],
                 ..ServerSpec::default()
             }),
             timeout_secs: 240,

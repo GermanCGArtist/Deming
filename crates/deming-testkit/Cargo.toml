@@ -21,6 +21,7 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 deming-core = { path = "../deming-core" }
 deming-engine = { path = "../deming-engine" }
+deming-experiment = { path = "../deming-experiment" }
 deming-runner = { path = "../deming-runner" }
 tokio = { workspace = true }
 uuid = { workspace = true }

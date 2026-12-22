@@ -23,6 +23,17 @@ pub enum ProcessPriority {
     High,
 }
 
+/// Which logical CPUs the processes of a job may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuPolicy {
+    /// No pinning: the OS spreads the processes. CPU counts are still budgeted.
+    #[default]
+    None,
+    /// Every process gets CPUs of its own that no other Deming process on this machine uses.
+    Disjoint,
+}
+
 /// Global CPU, memory, and concurrency limits enforced by the orchestrator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -33,8 +44,14 @@ pub struct GlobalResourceLimits {
     pub max_concurrent_instances: usize,
     /// Default RAM allocation (in MiB) when an instance does not specify `ram_mb`.
     pub default_instance_ram_mb: u64,
-    /// Default CPU core affinity/limit per instance when `cpu_cores` is unset.
+    /// CPUs budgeted for a process that does not say `cpu_cores` (and pinned to it under `cpu_policy: disjoint`).
     pub default_cpu_cores_per_instance: usize,
+    /// CPUs all running jobs may use together (`None`: all of the machine).
+    pub max_total_cpus: Option<usize>,
+    /// Whether processes are pinned to CPUs.
+    pub cpu_policy: CpuPolicy,
+    /// RAM in MiB that must stay free on the machine before a job starts (`0`: not checked).
+    pub min_free_ram_mb: u64,
     /// Process priority applied to spawned JVM processes.
     pub process_priority: ProcessPriority,
 }
@@ -46,6 +63,9 @@ impl Default for GlobalResourceLimits {
             max_concurrent_instances: 4,
             default_instance_ram_mb: 2_048,
             default_cpu_cores_per_instance: 2,
+            max_total_cpus: None,
+            cpu_policy: CpuPolicy::None,
+            min_free_ram_mb: 0,
             process_priority: ProcessPriority::Normal,
         }
     }
@@ -205,6 +225,9 @@ mod tests {
                 max_concurrent_instances: 6,
                 default_instance_ram_mb: 4_096,
                 default_cpu_cores_per_instance: 4,
+                max_total_cpus: Some(24),
+                cpu_policy: CpuPolicy::Disjoint,
+                min_free_ram_mb: 2_048,
                 process_priority: ProcessPriority::AboveNormal,
             },
             retention: RetentionPolicy {

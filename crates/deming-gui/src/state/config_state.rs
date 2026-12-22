@@ -66,6 +66,8 @@ pub struct SettingsDraft {
     pub show_github_token: bool,
     pub source_repo_dir: String,
     pub manhattan_engine_path: String,
+    /// The loaded limits: keeps those this form does not show.
+    pub limits: GlobalResourceLimits,
 }
 
 impl SettingsDraft {
@@ -77,6 +79,7 @@ impl SettingsDraft {
             default_instance_ram_mb: cfg.global_limits.default_instance_ram_mb,
             default_cpu_cores_per_instance: cfg.global_limits.default_cpu_cores_per_instance,
             process_priority: cfg.global_limits.process_priority,
+            limits: cfg.global_limits.clone(),
             max_runs: cfg.retention.max_runs,
             compress_after_runs: cfg.retention.compress_after_runs,
             auto_prune: cfg.retention.auto_prune,
@@ -131,6 +134,7 @@ impl SettingsDraft {
                 default_instance_ram_mb: self.default_instance_ram_mb,
                 default_cpu_cores_per_instance: self.default_cpu_cores_per_instance,
                 process_priority: self.process_priority,
+                ..self.limits.clone()
             },
             retention: RetentionPolicy {
                 max_runs: self.max_runs.max(1),

@@ -160,6 +160,7 @@ fn apply_manhattan_preset(state: &mut UiState, mode: EngineMode, scenario: Optio
                 ram_mb: 256,
                 worker_timeout_secs: 420,
                 use_worker_timeout: false,
+                kept: None,
             },
             EngineDraft {
                 id: "engine_b".into(),
@@ -172,6 +173,7 @@ fn apply_manhattan_preset(state: &mut UiState, mode: EngineMode, scenario: Optio
                 ram_mb: 256,
                 worker_timeout_secs: 420,
                 use_worker_timeout: false,
+                kept: None,
             },
         ];
     } else {
@@ -186,6 +188,7 @@ fn apply_manhattan_preset(state: &mut UiState, mode: EngineMode, scenario: Optio
             ram_mb: 256,
             worker_timeout_secs: 120,
             use_worker_timeout: false,
+            kept: None,
         }];
     }
 

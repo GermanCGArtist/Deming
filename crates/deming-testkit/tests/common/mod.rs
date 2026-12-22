@@ -30,7 +30,7 @@ pub struct Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        if !std::thread::panicking() && std::env::var_os("KEEP_LAB").is_none() {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -110,6 +110,59 @@ impl Lab {
         self.job(&[("manhattan-real-project", "p.mproj".into()), ("manhattan-real-bots", "2".into())], server, engine)
     }
 
+    /// Files of an installed server, cases on disk and a world, for experiments.
+    pub fn experiment_files(&self) {
+        let r = &self.root;
+        for d in ["files/libraries/org", "files/versions/26.3", "files/.fabric/server", "cases", "world/region"] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        for (f, text) in [
+            ("files/libraries/org/lib.jar", "library"),
+            ("files/versions/26.3/server-26.3.jar", "server"),
+            ("files/.fabric/server/remapped.jar", "remapped"),
+            ("launcher.jar", "launcher"),
+            ("fleet.jar", "fleet mod"),
+            ("job.mproj", "project"),
+            ("world/level.dat", "level"),
+            ("world/region/r.0.0.mca", "original"),
+            ("world/session.lock", ""),
+        ] {
+            std::fs::write(r.join(f), text).unwrap();
+        }
+        for i in 0..12 {
+            let fam = if i % 2 == 0 { "clear_box" } else { "goto_far" };
+            let case = json!({"id": format!("{fam}/{i:03}"), "family": fam, "limit_s": 20 + i, "world_seed": null,
+                              "setup": ["fill 1 2 3 4 5 6 stone"], "script": ["goto(pos(1, 2, 3))"], "checks": []});
+            std::fs::write(r.join(format!("cases/c{i:03}.json")), case.to_string()).unwrap();
+        }
+    }
+
+    /// An experiment on the fake programs; `extra` replaces top-level keys.
+    pub fn experiment_json(&self, server: &[(&str, &str)], a: &[(&str, &str)], b: &[(&str, &str)], extra: serde_json::Value) -> serde_json::Value {
+        let pids = self.pids();
+        let mut spec = json!({
+            "name": "lab",
+            "a": {"engine": fake_engine(), "env": env_of(a, &pids)},
+            "b": {"engine": fake_engine(), "env": env_of(b, &pids)},
+            "server": {"java": fake_server(), "jar": "launcher.jar", "files": "files", "ram_mb": 256,
+                       "mods": [{"local_path": "fleet.jar"}], "env": env_of(server, &pids)},
+            "engine": {"ram_mb": 128, "restarts": 0},
+            "scenarios": [{"kind": "suite_cases", "id": "suite", "cases": "cases", "servers": 1, "slots": 4}],
+            "limits": {"on_busy": "ignore", "free_ram_mb": 0, "free_disk_mb": 1},
+            "analysis": {"bootstrap_samples": 2000}
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            spec[k] = v.clone();
+        }
+        spec
+    }
+
+    pub fn write_spec(&self, spec: &serde_json::Value) -> PathBuf {
+        let path = self.root.join("experiment.json");
+        std::fs::write(&path, spec.to_string()).unwrap();
+        path
+    }
+
     pub async fn run(&self, job: &TestJobSpec) -> anyhow::Result<RunManifest> {
         self.run_with(job, Arc::new(AbortHandle::new())).await
     }
@@ -141,11 +194,12 @@ impl Lab {
     /// Every fake process left a file with its id: none of them may still run.
     pub fn assert_no_process_left(&self) {
         let left = || -> Vec<String> {
+            let running = running_fakes();
             std::fs::read_dir(self.pids())
                 .into_iter()
                 .flatten()
                 .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .filter(|n| n.rsplit('-').next().and_then(|p| p.parse().ok()).is_some_and(is_running))
+                .filter(|n| n.rsplit('-').next().and_then(|p| p.parse().ok()).is_some_and(|p| running.contains(&p)))
                 .collect()
         };
         assert!(std::fs::read_dir(self.pids()).unwrap().count() > 0, "no fake process has run");
@@ -157,11 +211,12 @@ impl Lab {
     }
 }
 
-/// Whether one of the fake programs runs under this id (ids are reused, so the name counts too).
-fn is_running(pid: u32) -> bool {
-    let out = std::process::Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH", "/FI", &format!("PID eq {pid}")])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).contains("fake-")
+/// Process ids of all running fake programs (ids are reused, so the name counts too).
+fn running_fakes() -> Vec<u32> {
+    let out = std::process::Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("\"fake-"))
+        .filter_map(|l| l.split("\",\"").nth(1)?.parse().ok())
+        .collect()
 }

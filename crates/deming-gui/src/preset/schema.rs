@@ -173,6 +173,9 @@ pub struct EngineDraft {
     pub ram_mb: u64,
     pub worker_timeout_secs: u64,
     pub use_worker_timeout: bool,
+    /// The loaded spec: keeps what this form does not show.
+    #[serde(default)]
+    pub kept: Option<Box<deming_core::EngineSpec>>,
 }
 
 impl EngineDraft {
@@ -190,6 +193,7 @@ impl EngineDraft {
             ram_mb: 256,
             worker_timeout_secs: 420,
             use_worker_timeout: false,
+            kept: None,
         }
     }
 }
@@ -214,6 +218,9 @@ pub struct ServerDraft {
     pub on_ready_commands: Vec<String>,
     #[serde(default)]
     pub test_rule: Option<CompletionRuleDraft>,
+    /// The loaded spec: keeps what this form does not show.
+    #[serde(default)]
+    pub kept: Option<Box<deming_core::ServerSpec>>,
 }
 
 impl Default for ServerDraft {
@@ -234,6 +241,7 @@ impl Default for ServerDraft {
             properties_text: "gamemode=creative\ndifficulty=peaceful".to_string(),
             on_ready_commands: Vec::new(),
             test_rule: None,
+            kept: None,
         }
     }
 }
