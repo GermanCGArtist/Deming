@@ -119,8 +119,11 @@ async fn a_server_that_never_gets_ready_fails_and_ends() {
     job.timeout_secs = 1; // startup has at least 30 s: abort instead
     let abort = Arc::new(AbortHandle::new());
     let stop = Arc::clone(&abort);
+    let pids = lab.pids();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        while std::fs::read_dir(&pids).map_or(0, |d| d.count()) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         stop.abort().unwrap();
     });
     assert!(lab.run_with(&job, abort).await.is_err());
