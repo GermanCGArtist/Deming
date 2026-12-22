@@ -1,0 +1,5 @@
+[23:46:17] [Server thread/INFO]: SUITE_RESULT id=terrain_clear/7eac34df29 family=terrain_clear pass=true script_pass=true checks=2/2 elapsed_ms=12920 blocks_moved=4 stuck_count=0 interrupts_handled=0 deaths=0 reason=-
+[23:46:17] [Server thread/INFO]: [STDOUT]: SUITE_RESULT id=terrain_clear/7eac34df29 family=terrain_clear pass=true script_pass=true checks=2/2 elapsed_ms=12920 blocks_moved=4 stuck_count=0 interrupts_handled=0 deaths=0 reason=-
+[23:46:28] [Server thread/INFO]: SUITE_RESULT id=terrain_nav/c969e92bef family=terrain_nav pass=true script_pass=true checks=2/2 elapsed_ms=9402 blocks_moved=36 stuck_count=0 interrupts_handled=0 deaths=0 reason=-
+[23:46:28] [Server thread/INFO]: SUITE_BATCH_DONE total=2 passed=2 failed=0
+[23:46:28] [Server thread/INFO]: [STDOUT]: SUITE_BATCH_DONE total=2 passed=2 failed=0

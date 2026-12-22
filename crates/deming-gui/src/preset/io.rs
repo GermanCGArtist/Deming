@@ -285,6 +285,7 @@ impl EngineDraft {
                 None
             },
             env: BTreeMap::new(),
+            ..EngineSpec::default()
         })
     }
 
@@ -362,6 +363,7 @@ impl ServerDraft {
             },
             on_ready_commands: self.on_ready_commands.clone(),
             test_rule,
+            ..ServerSpec::default()
         }))
     }
 
@@ -593,6 +595,7 @@ mod tests {
                 ram_mb: Some(4096),
                 on_ready_commands: vec![],
                 test_rule: None,
+                ..ServerSpec::default()
             }),
             timeout_secs: 240,
             fail_fast: false,

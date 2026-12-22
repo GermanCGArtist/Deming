@@ -111,6 +111,7 @@ impl GuiBridge {
                         }
                     },
                 )),
+                ..JobExecutionOptions::default()
             };
 
             let result = execute_job_with_ipc_options(&config, &spec, run_abort, options)

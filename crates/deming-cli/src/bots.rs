@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use deming_core::suite_plan::{property_path, SuiteBatch};
 use deming_core::{
     DemingConfig, EngineMode, EngineSpec, ModLoader, ModSource, RunStatus, ServerSpec,
     SuiteBatchReport, SuiteCaseReport, TestCompletionRule, TestJobSpec,
@@ -49,7 +50,13 @@ pub fn build_bots_job_spec(args: &BotsRunArgs) -> Result<TestJobSpec> {
     let require_fleet = !matches!(mode, EngineMode::JoinProbe);
     let require_lease = matches!(mode, EngineMode::LeaseProbe);
 
-    let worker_groups = split_workers_into_groups(&args.workers, args.groups)?;
+    let batch = match &args.suite_batch {
+        Some(p) => Some(SuiteBatch::load(p).with_context(|| format!("cannot read batch {}", p.display()))?),
+        None => None,
+    };
+    let workers = batch.as_ref().map_or_else(|| args.workers.clone(), |b| b.bots().join(","));
+    let worker_groups = split_workers_into_groups(&workers, args.groups)?;
+    let worker_count: usize = worker_groups.iter().map(Vec::len).sum();
     let engines: Vec<EngineSpec> = worker_groups
         .into_iter()
         .enumerate()
@@ -76,6 +83,8 @@ pub fn build_bots_job_spec(args: &BotsRunArgs) -> Result<TestJobSpec> {
                 None
             },
             env: BTreeMap::new(),
+            restarts: args.engine_restarts,
+            ..EngineSpec::default()
         })
         .collect();
 
@@ -141,6 +150,22 @@ pub fn build_bots_job_spec(args: &BotsRunArgs) -> Result<TestJobSpec> {
         });
     }
 
+    let mut ready_pattern = r"Done \(".to_string();
+    if let (Some(batch), Some(path)) = (&batch, &args.suite_batch) {
+        server_properties = batch.server_properties(&std::path::absolute(path)?);
+        // the bridge builds the world after "Done" and asks for the bots only then
+        ready_pattern = r"\[Suite\] world set up".to_string();
+    }
+    if let Some(project) = &args.real_project {
+        let project = std::path::absolute(project)?;
+        server_properties.insert("manhattan-real-project".to_string(), property_path(&project));
+        server_properties.insert("manhattan-real-bots".to_string(), worker_count.to_string());
+    }
+    for prop in &args.server_props {
+        let (k, v) = prop.split_once('=').with_context(|| format!("--server-prop '{prop}' is not KEY=VALUE"))?;
+        server_properties.insert(k.trim().to_string(), v.to_string());
+    }
+
     Ok(TestJobSpec {
         name: args.name.clone(),
         engines,
@@ -154,11 +179,12 @@ pub fn build_bots_job_spec(args: &BotsRunArgs) -> Result<TestJobSpec> {
             online_mode: false,
             port: None,
             server_properties,
-            ready_pattern: r"Done \(".to_string(),
+            ready_pattern,
             auto_connect_clients: true,
             ram_mb: Some(args.server_ram_mb),
             on_ready_commands: Vec::new(),
             test_rule,
+            ..ServerSpec::default()
         }),
         timeout_secs: args.timeout,
         fail_fast: true,
@@ -377,6 +403,7 @@ pub async fn run_bots_suite(
                 ram_mb: None,
                 worker_timeout_secs: Some(timeout_secs),
                 env: BTreeMap::new(),
+                ..EngineSpec::default()
             }],
             instances: Vec::new(),
             matrix: None,
@@ -421,6 +448,7 @@ pub async fn run_bots_suite(
                     success_regex: "SUITE_BATCH_DONE".to_string(),
                     failure_regex: None,
                 }),
+                ..ServerSpec::default()
             }),
             timeout_secs,
             fail_fast: true,
@@ -476,15 +504,9 @@ pub fn write_suite_report_files(
             .unwrap_or_else(|| SuiteCaseReport {
                 id: case.id.clone(),
                 family: case.family.clone(),
-                passed: false,
-                script_pass: false,
-                checks: "0/0".to_string(),
-                elapsed_ms: -1,
-                blocks_moved: 0,
-                stuck_count: 0,
-                interrupts_handled: 0,
-                deaths: 0,
                 reason: "missing from server log".to_string(),
+                infra: true,
+                ..SuiteCaseReport::default()
             });
         jsonl.push_str(&serde_json::to_string(&row)?);
         jsonl.push('\n');
@@ -513,6 +535,9 @@ pub fn write_suite_report_files(
         total_chunks_completed: 0,
         bench_results: Vec::new(),
         suite: Some(summary.clone()),
+        real_jobs: Vec::new(),
+        failure_kind: None,
+        failure_reason: None,
     };
     let status = if summary.failed == 0 {
         RunStatus::Passed
@@ -547,6 +572,10 @@ mod tests {
             extra_mods: vec![],
             scenario: Some("rust_clear_4".into()),
             suite_manifest: None,
+            suite_batch: None,
+            real_project: None,
+            server_props: vec![],
+            engine_restarts: 0,
             server_ram_mb: 2048,
             engine_bin: None,
             timeout: 420,
@@ -569,6 +598,43 @@ mod tests {
             Some("rust_clear_4")
         );
         assert!(srv.test_rule.is_some());
+    }
+
+    #[test]
+    fn builds_specs_for_a_suite_batch_and_a_real_job() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!("deming-batch-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let batch = dir.join("batch.json");
+        std::fs::write(
+            &batch,
+            r#"{"night":false,"seed":42,"slots":[{"bot":"S00B00","cases":[{"id":"a/1"}]},{"bot":"S00B01","cases":[{"id":"a/2"}]}]}"#,
+        )
+        .unwrap();
+        let spec = |extra: &[&str]| {
+            let mut argv = vec!["deming", "bots", "run"];
+            argv.extend(extra);
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                Some(crate::cli::args::Commands::Bots(b)) => match b.action {
+                    crate::cli::args::BotsAction::Run(a) => build_bots_job_spec(&a).unwrap(),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        };
+        let job = spec(&["--suite-batch", batch.to_str().unwrap()]);
+        assert_eq!(job.engines[0].workers, ["S00B00", "S00B01"]);
+        let srv = job.server.unwrap();
+        assert_eq!(srv.server_properties["level-seed"], "42");
+        assert_eq!(srv.server_properties["view-distance"], "6");
+        assert!(srv.server_properties["manhattan-suite-batch"].ends_with("batch.json"));
+        assert!(srv.test_rule.is_none());
+
+        let job = spec(&["--real-project", "job.mproj", "--workers", "T01,T02,T03", "--server-prop", "manhattan-real-timeout=60"]);
+        let srv = job.server.unwrap();
+        assert_eq!(srv.server_properties["manhattan-real-bots"], "3");
+        assert_eq!(srv.server_properties["manhattan-real-timeout"], "60");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -607,14 +673,9 @@ mod tests {
                 id: "clear_box/01".into(),
                 family: "clear_box".into(),
                 passed: true,
-                script_pass: true,
-                checks: "2/2".into(),
-                elapsed_ms: 800,
-                blocks_moved: 5,
-                stuck_count: 0,
-                interrupts_handled: 0,
-                deaths: 0,
+                elapsed_ms: Some(800),
                 reason: "ok".into(),
+                ..SuiteCaseReport::default()
             },
         );
         let summary = write_suite_report_files(&out_dir, &all, &results).unwrap();

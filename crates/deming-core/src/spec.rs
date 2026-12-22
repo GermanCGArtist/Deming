@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::config::ProcessPriority;
+
 /// Supported Minecraft mod loaders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -208,6 +210,79 @@ pub struct ServerSpec {
     /// Optional completion rule evaluated against server logs (enables server-only test jobs).
     #[serde(default)]
     pub test_rule: Option<TestCompletionRule>,
+    /// Extra JVM arguments, after Deming's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jvm_args: Vec<String>,
+    /// Extra environment variables of the server process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Temp directory of the server. Keep it short: the JDK's loopback pipe fails under long paths on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_dir: Option<PathBuf>,
+    /// Where the world comes from (`None`: the server generates one from `server_properties`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<WorldSource>,
+    /// Optional CPU count for the server; falls back to the global default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<usize>,
+    /// Optional process priority; falls back to the global one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ProcessPriority>,
+}
+
+impl Default for ServerSpec {
+    /// An offline vanilla server on a free port.
+    fn default() -> Self {
+        Self {
+            mc_version: String::new(),
+            loader: ModLoader::Vanilla,
+            loader_version: None,
+            mods: Vec::new(),
+            online_mode: false,
+            port: None,
+            server_properties: BTreeMap::new(),
+            ready_pattern: r"Done \(".to_string(),
+            auto_connect_clients: true,
+            ram_mb: None,
+            on_ready_commands: Vec::new(),
+            test_rule: None,
+            jvm_args: Vec::new(),
+            env: BTreeMap::new(),
+            temp_dir: None,
+            world: None,
+            cpu_cores: None,
+            priority: None,
+        }
+    }
+}
+
+/// Where a server's world comes from. The server always works on its own writable copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldSource {
+    /// The server generates the world from a seed.
+    Generated {
+        seed: String,
+        /// `level-type`, e.g. `minecraft:normal` or `minecraft:flat`.
+        #[serde(default)]
+        level_type: Option<String>,
+    },
+    /// A world folder (the one that holds `level.dat`). It must not change while an experiment runs.
+    Folder {
+        path: PathBuf,
+        /// File name prefixes to leave out of the copy.
+        #[serde(default)]
+        exclude: Vec<String>,
+    },
+    /// A zipped world, unpacked once into the cache and never written there.
+    Snapshot {
+        archive: PathBuf,
+        /// Expected SHA-256 of the archive.
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        exclude: Vec<String>,
+    },
 }
 
 /// Execution mode for a local Manhattan Rust bot engine group.
@@ -278,6 +353,40 @@ pub struct EngineSpec {
     /// Optional extra environment variables passed to the engine process.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// How often a dead Engine is started again while the server still has work.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restarts: u32,
+    /// Optional CPU count for the process; falls back to the global default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<usize>,
+    /// Optional process priority; falls back to the global one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ProcessPriority>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Default for EngineSpec {
+    /// A join probe without workers.
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            workers: Vec::new(),
+            require_fleet: false,
+            require_lease: false,
+            mode: None,
+            binary_path: None,
+            ram_mb: None,
+            worker_timeout_secs: None,
+            env: BTreeMap::new(),
+            restarts: 0,
+            cpu_cores: None,
+            priority: None,
+        }
+    }
 }
 
 impl EngineSpec {
@@ -497,6 +606,7 @@ mod tests {
                 ram_mb: Some(4096),
                 on_ready_commands: vec!["/tps".to_string()],
                 test_rule: None,
+                ..ServerSpec::default()
             }),
             timeout_secs: 300,
             fail_fast: false,

@@ -12,8 +12,9 @@ use chrono::Utc;
 use deming_archive::{apply_retention, BufferedRunLogWriter, RunArchiveWriter};
 use deming_auth::AccountStore;
 use deming_core::{
-    DemingConfig, EngineGroupReport, InstanceResult, InstanceSpec, InstanceState,
-    ManhattanRunReport, RunEvent, RunManifest, RunStatus, TestJobSpec,
+    is_server_end_line, DemingConfig, EngineGroupReport, FailureKind, InstanceResult, InstanceSpec,
+    InstanceState, ManhattanRunReport, RunEvent, RunManifest, RunStatus, ServerOutputAccumulator, ServerSpec,
+    TestCompletionRule, TestJobSpec,
 };
 use deming_fetch::{
     ensure_java_runtime_with_progress, required_java_version,
@@ -23,22 +24,56 @@ use deming_fetch::{
 use deming_ipc::{IpcClient, IpcMessage, IpcServer};
 use deming_runner::{
     capture_instance_screenshot, evaluate_rule, index_screenshots, run_client, AbortHandle,
-    ClientLaunchConfig, EvaluationContext, ResourceScheduler, ServerLaunchConfig, ServerProcess,
+    ClientLaunchConfig, CpuSet, EvaluationContext, LineTap, ResourceScheduler, ServerExit, ServerHooks,
+    ServerLaunchConfig, ServerProcess,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use self::engines::{EngineRun, EngineStop};
 use crate::helpers::{
     emit_instance_state, fail_result, make_progress_callback, resolve_account_token,
     strip_unexpanded_mojang_args,
 };
+
+/// Server properties that make a Manhattan bridge run a job and report its end on the log.
+pub(crate) const BRIDGE_PROPERTIES: [&str; 3] =
+    ["manhattan-suite-manifest", "manhattan-suite-batch", "manhattan-real-project"];
+
+/// Time an Engine gets to leave by itself after the suite's end. A real job never tells it to.
+const SUITE_EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Time a server gets to save its world.
+const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Log lines that may wait for the event writer; more make the reader of the process wait.
+const MAX_QUEUED_LOG_LINES: usize = 20_000;
+
+fn is_bridge_failure(line: &str) -> bool {
+    ["[Suite] cannot read batch", "[Real] cannot read project", "[SuiteBridge] Failed to load manifest"]
+        .iter()
+        .any(|m| line.contains(m))
+}
 
 /// Callback invoked once a run's [`RunArchiveWriter`] directory has been created.
 pub type RunInitializedCallback = Arc<dyn Fn(Uuid, &Path) + Send + Sync>;
 
 /// Callback invoked when an instance is registered so callers (e.g. GUI) can attach per-instance controls.
 pub type InstanceRegisteredCallback = Arc<dyn Fn(&str, AbortHandle, &Path) + Send + Sync>;
+
+/// A server that is ready to start: nothing is downloaded or installed for it.
+#[derive(Debug, Clone)]
+pub struct PreparedServer {
+    /// Directory that already holds the server's files; `None` for `servers/<run id>`.
+    pub dir: Option<PathBuf>,
+    /// The program to start.
+    pub java_exe: PathBuf,
+    /// Server jar, or `None` when `jvm_args` name a class path.
+    pub server_jar: Option<PathBuf>,
+    pub jvm_args: Vec<String>,
+    pub program_args: Vec<String>,
+}
 
 /// Optional hooks and overrides for [`execute_job_with_options`] and [`execute_job_with_ipc_options`].
 #[derive(Clone, Default)]
@@ -51,6 +86,8 @@ pub struct JobExecutionOptions {
     pub on_initialized: Option<RunInitializedCallback>,
     /// Invoked for each instance before launch with its dedicated [`AbortHandle`] and working directory.
     pub on_instance_registered: Option<InstanceRegisteredCallback>,
+    /// Starts this server instead of installing one from the job's `server` section.
+    pub prepared_server: Option<PreparedServer>,
 }
 
 /// Executes [`execute_job`] while ensuring an IPC endpoint is active in `config.workspace_dir`.
@@ -230,6 +267,8 @@ pub async fn execute_job_with_options(
 
     // Event forwarding task: persists RunEvents via persistent buffered handles, forwards to optional live sink, and broadcasts over IPC.
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<RunEvent>();
+    let log_permits = Arc::new(Semaphore::new(MAX_QUEUED_LOG_LINES));
+    let permits_back = Arc::clone(&log_permits);
     let base_archive_for_events = {
         let guard = archive.lock().await;
         guard.clone()
@@ -251,6 +290,10 @@ pub async fn execute_job_with_options(
                     };
                     let _ = log_writer.append_event(&event);
                     let is_log_line = if let RunEvent::LogLine { source, line, .. } = &event {
+                        // client lines take no permit: the surplus is harmless, but must not grow for ever
+                        if permits_back.available_permits() < MAX_QUEUED_LOG_LINES {
+                            permits_back.add_permits(1);
+                        }
                         if source == "server" {
                             let _ = log_writer.append_server_line(line);
                         } else {
@@ -380,6 +423,25 @@ pub async fn execute_job_with_options(
         connect_target: Option<(String, u16)>,
     }
 
+    // A Manhattan bridge prints a line when its work is over; other servers run until their clients are done.
+    let bridge_job = job.server.as_ref().is_some_and(|srv| {
+        BRIDGE_PROPERTIES.iter().any(|k| srv.server_properties.contains_key(*k))
+    });
+    let (tap_tx, mut tap_rx) = mpsc::channel::<String>(1024);
+    let server_output_task = tokio::spawn(async move {
+        let mut acc = ServerOutputAccumulator::default();
+        while let Some(line) = tap_rx.recv().await {
+            acc.push_line(&line);
+        }
+        acc
+    });
+
+    let server_dir = options
+        .prepared_server
+        .as_ref()
+        .and_then(|p| p.dir.clone())
+        .unwrap_or_else(|| config.servers_dir().join(run_id.to_string()));
+
     // Resolve mods client & optional dedicated server.
     let prep_result: Result<PrepState> = async {
         let modrinth = ModrinthClient::new().context("failed to initialize ModrinthClient")?;
@@ -387,110 +449,40 @@ pub async fn execute_job_with_options(
         let mut connect_target: Option<(String, u16)> = None;
 
         if let Some(server_spec) = &job.server {
-            let server_dir = config.servers_dir().join(run_id.to_string());
             tokio::fs::create_dir_all(&server_dir).await?;
-
-            let java_ver = required_java_version(&server_spec.mc_version);
-            let java = ensure_java_runtime_with_progress(
-                &config.cache_dir(),
-                java_ver,
-                Some(make_progress_callback(
-                    event_tx.clone(),
-                    run_id,
-                    None,
-                    "java",
-                )),
-            )
-            .await
-            .context("failed to provision Java runtime for server")?;
-
-            let profile = resolve_and_install_loader_with_progress(
-                config,
-                &server_spec.mc_version,
-                server_spec.loader,
-                server_spec.loader_version.as_deref(),
-                LoaderSide::Server,
-                &server_dir,
-                Some(&java.executable),
-                Some(make_progress_callback(
-                    event_tx.clone(),
-                    run_id,
-                    None,
-                    "loader",
-                )),
-            )
-            .await
-            .context("failed to resolve/install server loader")?;
-
-            resolve_mods_with_progress(
-                &modrinth,
-                &server_spec.mods,
-                &server_spec.mc_version,
-                server_spec.loader,
-                &config.cache_dir(),
-                &server_dir.join("mods"),
-                Some(make_progress_callback(
-                    event_tx.clone(),
-                    run_id,
-                    None,
-                    "mods",
-                )),
-            )
-            .await
-            .context("failed to resolve server mods")?;
 
             let ram_mb = server_spec
                 .ram_mb
                 .unwrap_or(config.global_limits.default_instance_ram_mb);
-
-            let (jvm_args, program_args) = if profile.server_jar.is_some() {
-                let mut prog = profile.game_args.clone();
-                if !prog.iter().any(|a| a == "nogui") {
-                    prog.push("nogui".to_string());
+            let prepared = match &options.prepared_server {
+                Some(p) => p.clone(),
+                None => {
+                    install_server(config, run_id, server_spec, ram_mb, &server_dir, &modrinth, &event_tx).await?
                 }
-                (profile.jvm_args.clone(), prog)
-            } else {
-                let mut jvm = Vec::new();
-                if ram_mb > 0 {
-                    let xms = ram_mb.min(512).max(128.min(ram_mb));
-                    jvm.push(format!("-Xms{xms}M"));
-                    jvm.push(format!("-Xmx{ram_mb}M"));
-                }
-                jvm.extend(profile.jvm_args.iter().cloned());
-                if !profile.classpath.is_empty() {
-                    let sep = if cfg!(windows) { ";" } else { ":" };
-                    let cp = profile
-                        .classpath
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(sep);
-                    jvm.push("-cp".to_string());
-                    jvm.push(cp);
-                }
-                let mut prog = Vec::new();
-                if !profile.main_class.is_empty() {
-                    prog.push(profile.main_class.clone());
-                }
-                prog.extend(profile.game_args.iter().cloned());
-                if !prog.iter().any(|a| a == "nogui") {
-                    prog.push("nogui".to_string());
-                }
-                (jvm, prog)
             };
 
             let server_cfg = ServerLaunchConfig {
                 run_id,
-                java_exe: java.executable,
-                server_dir,
-                server_jar: profile.server_jar,
-                jvm_args,
-                program_args,
+                java_exe: prepared.java_exe,
+                server_dir: server_dir.clone(),
+                server_jar: prepared.server_jar,
+                jvm_args: prepared.jvm_args,
+                program_args: prepared.program_args,
                 spec: server_spec.clone(),
                 ram_mb,
-                cpu_cores: Some(config.global_limits.default_cpu_cores_per_instance),
-                priority: config.global_limits.process_priority,
+                cpus: Some(CpuSet::new(
+                    0..server_spec
+                        .cpu_cores
+                        .unwrap_or(config.global_limits.default_cpu_cores_per_instance),
+                )),
+                priority: server_spec.priority.unwrap_or(config.global_limits.process_priority),
                 startup_timeout_secs: job.timeout_secs.max(30),
+                hooks: ServerHooks {
+                    is_end_line: bridge_job.then_some(is_server_end_line as fn(&str) -> bool),
+                    is_fatal_line: Some(is_bridge_failure),
+                    tap: Some(LineTap { filter: is_result_line, tx: tap_tx.clone() }),
+                    log_permits: Some(Arc::clone(&log_permits)),
+                },
             };
 
             let proc = ServerProcess::start(server_cfg, &abort, Some(event_tx.clone()))
@@ -541,6 +533,11 @@ pub async fn execute_job_with_options(
         }
     };
 
+    drop(tap_tx);
+    let (server_exit, server_end) = match &server_process {
+        Some(p) => (Some(p.exited()), Some(p.end_line())),
+        None => (None, None),
+    };
     let server_handle = server_process.map(|p| Arc::new(Mutex::new(p)));
     let srv_cmd_task = server_handle.as_ref().map(|srv_arc| {
         let srv_clone = Arc::clone(srv_arc);
@@ -557,6 +554,16 @@ pub async fn execute_job_with_options(
     }
 
     // Schedule and run all client instances and Manhattan Engine groups in parallel.
+    let (stop_tx, stop_rx) = watch::channel::<Option<EngineStop>>(None);
+    // aborted with the run, and when the server crashes
+    let client_abort = Arc::new(AbortHandle::new());
+    let client_abort_link = {
+        let (run, clients) = (Arc::clone(&abort), Arc::clone(&client_abort));
+        tokio::spawn(async move {
+            run.cancelled().await;
+            let _ = clients.abort();
+        })
+    };
     let scheduler = Arc::new(ResourceScheduler::from_limits(&config.global_limits));
     enum TaskOutcome {
         Client(InstanceResult),
@@ -581,20 +588,25 @@ pub async fn execute_job_with_options(
             let tx_clone = event_tx.clone();
             let on_inst_cb = options.on_instance_registered.clone();
             let timeout_secs = job.timeout_secs;
+            let cores = engine.cpu_cores.unwrap_or(config.global_limits.default_cpu_cores_per_instance);
+            let run = EngineRun {
+                run_id,
+                priority: engine.priority.unwrap_or(config.global_limits.process_priority),
+                spec: engine,
+                binary,
+                port,
+                instances_root: root_clone,
+                timeout_secs,
+                cpus: Some(CpuSet::new(0..cores)),
+                abort: abort_clone,
+                stop: stop_rx.clone(),
+                event_tx: tx_clone,
+                log_permits: Some(Arc::clone(&log_permits)),
+                on_registered: on_inst_cb,
+            };
             join_set.spawn(async move {
-                let (res, report) = engines::run(
-                    run_id,
-                    engine,
-                    binary,
-                    port,
-                    root_clone,
-                    timeout_secs,
-                    scheduler_clone,
-                    abort_clone,
-                    tx_clone,
-                    on_inst_cb,
-                )
-                .await;
+                let _permit = scheduler_clone.acquire(run.spec.effective_ram_mb(), Some(&run.abort)).await;
+                let (res, report) = run.run().await;
                 TaskOutcome::Engine(res, report)
             });
         }
@@ -602,7 +614,7 @@ pub async fn execute_job_with_options(
 
     for inst in job.instances.clone() {
         let cfg_clone = config.clone();
-        let abort_clone = Arc::clone(&abort);
+        let abort_clone = Arc::clone(&client_abort);
         let scheduler_clone = Arc::clone(&scheduler);
         let archive_clone = Arc::clone(&archive);
         let event_tx_clone = event_tx.clone();
@@ -637,20 +649,55 @@ pub async fn execute_job_with_options(
 
     let mut results = Vec::with_capacity(job.instances.len() + job.engines.len());
     let mut engine_reports = Vec::with_capacity(job.engines.len());
-    while let Some(joined) = join_set.join_next().await {
+    let mut server_exit = std::pin::pin!(maybe(server_exit));
+    let mut server_end = std::pin::pin!(maybe(server_end));
+    let mut crash: Option<ServerExit> = None;
+    // fail_fast ends the other processes, but the run has failed, not been aborted
+    let mut failed_fast = false;
+    let (mut watch_exit, mut watch_end) = (true, bridge_job);
+    loop {
+        let joined = tokio::select! {
+            biased;
+            _ = &mut server_end, if watch_end => {
+                watch_end = false;
+                let real = job.server.as_ref().is_some_and(|s| s.server_properties.contains_key("manhattan-real-project"));
+                let grace = if real { Duration::ZERO } else { SUITE_EXIT_GRACE };
+                let _ = stop_tx.send(Some(EngineStop::Finished { grace }));
+                continue;
+            }
+            exit = &mut server_exit, if watch_exit => {
+                watch_exit = false;
+                // its last lines may still be on their way
+                if watch_end && tokio::time::timeout(Duration::from_secs(2), &mut server_end).await.is_ok() {
+                    watch_end = false;
+                    let _ = stop_tx.send(Some(EngineStop::Finished { grace: Duration::ZERO }));
+                } else if watch_end || exit.code != Some(0) && stop_tx.borrow().is_none() {
+                    crash = Some(exit);
+                    let _ = stop_tx.send(Some(EngineStop::ServerGone));
+                    let _ = client_abort.abort();
+                }
+                continue;
+            }
+            joined = join_set.join_next() => match joined {
+                Some(j) => j,
+                None => break,
+            },
+        };
         match joined {
             Ok(TaskOutcome::Client(res)) => {
-                let failed = !res.passed && res.state != InstanceState::Aborted;
+                let failed = crash.is_none() && !res.passed && res.state != InstanceState::Aborted;
                 results.push(res);
                 if job.fail_fast && failed && !abort.is_aborted() {
+                    failed_fast = true;
                     let _ = abort.abort();
                 }
             }
             Ok(TaskOutcome::Engine(res, report)) => {
-                let failed = !res.passed && res.state != InstanceState::Aborted;
+                let failed = crash.is_none() && !res.passed && res.state != InstanceState::Aborted;
                 results.push(res);
                 engine_reports.push(report);
                 if job.fail_fast && failed && !abort.is_aborted() {
+                    failed_fast = true;
                     let _ = abort.abort();
                 }
             }
@@ -669,36 +716,48 @@ pub async fn execute_job_with_options(
                     attempts: 1,
                 });
                 if job.fail_fast && !abort.is_aborted() {
+                    failed_fast = true;
                     let _ = abort.abort();
                 }
             }
         }
     }
 
+    client_abort_link.abort();
     drop(srv_cmd_tx);
     if let Some(t) = srv_cmd_task {
         t.abort();
     }
 
+    // a server-only job has nothing else to wait for: give its rule the job's time to come true
+    if let (true, Some(srv), Some(rule)) =
+        (results.is_empty(), &server_handle, job.server.as_ref().and_then(|s| s.test_rule.as_ref()))
+    {
+        wait_for_rule(srv, rule, &abort, Duration::from_secs(job.timeout_secs.max(1))).await;
+    }
+
     // Evaluate optional server completion rule (supports server-only and Manhattan jobs).
     let mut server_passed = true;
-    let mut collected_server_logs: Vec<String> = Vec::new();
+    let mut rule_failure: Option<String> = None;
     if let Some(srv_arc) = server_handle {
         let mut srv = srv_arc.lock().await;
+        let srv_exit = srv.shutdown(SERVER_STOP_TIMEOUT).await.ok().flatten();
         let srv_logs = srv.logs();
-        let srv_exit = srv.shutdown(Duration::from_secs(10)).await.ok().flatten();
         if let Some(server_spec) = &job.server {
             if let Some(rule) = &server_spec.test_rule {
                 let eval_ctx = EvaluationContext {
                     exit_code: srv_exit,
                     timed_out: false,
                     aborted: abort.is_aborted(),
-                    logs: srv_logs.clone(),
-                    instance_dir: config.servers_dir().join(run_id.to_string()),
+                    logs: srv_logs,
+                    instance_dir: server_dir.clone(),
                 };
                 match evaluate_rule(rule, &eval_ctx) {
                     Ok(eval_res) => {
                         server_passed = eval_res.passed;
+                        if !eval_res.passed {
+                            rule_failure = Some(eval_res.reason.clone());
+                        }
                         let _ = event_tx.send(RunEvent::TestEvaluated {
                             run_id,
                             instance_id: "server".to_string(),
@@ -709,6 +768,7 @@ pub async fn execute_job_with_options(
                     }
                     Err(e) => {
                         server_passed = false;
+                        rule_failure = Some(e.to_string());
                         let _ = event_tx.send(RunEvent::TestEvaluated {
                             run_id,
                             instance_id: "server".to_string(),
@@ -720,33 +780,44 @@ pub async fn execute_job_with_options(
                 }
             }
         }
-        collected_server_logs = srv_logs;
     }
+    // the bridge's own result file wins over its log lines
+    let results_file = server_dir.join("suite-results.jsonl");
+    let server_output = server_output_task
+        .await
+        .unwrap_or_default()
+        .finish(tokio::fs::read_to_string(&results_file).await.ok().as_deref());
 
     if let Some(listener) = ipc_listener_task {
         listener.abort();
     }
 
-    let any_aborted =
-        abort.is_aborted() || results.iter().any(|r| r.state == InstanceState::Aborted);
-    let all_passed = if results.is_empty() {
-        job.server.is_some() && server_passed
+    let mut report = ManhattanRunReport::from_output(engine_reports, server_output);
+    let aborted = !failed_fast
+        && (abort.is_aborted()
+            || crash.is_none() && results.iter().any(|r| r.state == InstanceState::Aborted));
+    let failure = if let Some(exit) = crash {
+        Some((FailureKind::Infrastructure, format!("the server crashed (exit code {:?})", exit.code)))
     } else {
-        results.iter().all(|r| r.passed) && server_passed
+        judge(bridge_job, report.as_ref(), &results, rule_failure)
     };
-    let final_status = if any_aborted {
+    let final_status = if aborted {
         RunStatus::Aborted
-    } else if all_passed {
+    } else if failure.is_none() && server_passed && (!results.is_empty() || job.server.is_some()) {
         RunStatus::Passed
     } else {
         RunStatus::Failed
     };
+    if let (false, Some((kind, reason)), Some(report)) = (aborted, failure, report.as_mut()) {
+        report.failure_kind = Some(kind);
+        report.failure_reason = Some(reason);
+    }
 
     let finished_at = Utc::now();
     manifest.instances = results;
     manifest.status = final_status;
     manifest.finished_at = Some(finished_at);
-    manifest.manhattan_report = ManhattanRunReport::from_parts(engine_reports, &collected_server_logs);
+    manifest.manhattan_report = report;
 
     let _ = event_tx.send(RunEvent::RunFinished {
         run_id,
@@ -775,6 +846,189 @@ pub async fn execute_job_with_options(
     }
 
     Ok(manifest)
+}
+
+/// Installs Java, the loader and the mods of a server and says how to start it.
+async fn install_server(
+    config: &DemingConfig,
+    run_id: Uuid,
+    server_spec: &ServerSpec,
+    ram_mb: u64,
+    server_dir: &Path,
+    modrinth: &ModrinthClient,
+    event_tx: &mpsc::UnboundedSender<RunEvent>,
+) -> Result<PreparedServer> {
+    let java_ver = required_java_version(&server_spec.mc_version);
+    let java = ensure_java_runtime_with_progress(
+        &config.cache_dir(),
+        java_ver,
+        Some(make_progress_callback(
+            event_tx.clone(),
+            run_id,
+            None,
+            "java",
+        )),
+    )
+    .await
+    .context("failed to provision Java runtime for server")?;
+
+    let profile = resolve_and_install_loader_with_progress(
+        config,
+        &server_spec.mc_version,
+        server_spec.loader,
+        server_spec.loader_version.as_deref(),
+        LoaderSide::Server,
+        server_dir,
+        Some(&java.executable),
+        Some(make_progress_callback(
+            event_tx.clone(),
+            run_id,
+            None,
+            "loader",
+        )),
+    )
+    .await
+    .context("failed to resolve/install server loader")?;
+
+    resolve_mods_with_progress(
+        modrinth,
+        &server_spec.mods,
+        &server_spec.mc_version,
+        server_spec.loader,
+        &config.cache_dir(),
+        &server_dir.join("mods"),
+        Some(make_progress_callback(
+            event_tx.clone(),
+            run_id,
+            None,
+            "mods",
+        )),
+    )
+    .await
+    .context("failed to resolve server mods")?;
+
+    let (jvm_args, program_args) = if profile.server_jar.is_some() {
+        let mut prog = profile.game_args.clone();
+        if !prog.iter().any(|a| a == "nogui") {
+            prog.push("nogui".to_string());
+        }
+        (profile.jvm_args.clone(), prog)
+    } else {
+        let mut jvm = Vec::new();
+        if ram_mb > 0 {
+            let xms = ram_mb.min(512).max(128.min(ram_mb));
+            jvm.push(format!("-Xms{xms}M"));
+            jvm.push(format!("-Xmx{ram_mb}M"));
+        }
+        jvm.extend(profile.jvm_args.iter().cloned());
+        if !profile.classpath.is_empty() {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let cp = profile
+                .classpath
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(sep);
+            jvm.push("-cp".to_string());
+            jvm.push(cp);
+        }
+        let mut prog = Vec::new();
+        if !profile.main_class.is_empty() {
+            prog.push(profile.main_class.clone());
+        }
+        prog.extend(profile.game_args.iter().cloned());
+        if !prog.iter().any(|a| a == "nogui") {
+            prog.push("nogui".to_string());
+        }
+        (jvm, prog)
+    };
+    Ok(PreparedServer {
+        dir: None,
+        java_exe: java.executable,
+        server_jar: profile.server_jar,
+        jvm_args,
+        program_args,
+    })
+}
+
+/// Server log lines worth parsing.
+fn is_result_line(line: &str) -> bool {
+    ["SUITE_", "REAL_", "FLEET_BENCH_RESULT"].iter().any(|m| line.contains(m))
+}
+
+/// The future's value, or never when there is none.
+async fn maybe<T>(f: Option<impl std::future::Future<Output = T>>) -> T {
+    match f {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits until a pure log rule is decided, the server ends, or the time is up.
+async fn wait_for_rule(
+    server: &Mutex<ServerProcess>,
+    rule: &TestCompletionRule,
+    abort: &AbortHandle,
+    limit: Duration,
+) {
+    if !matches!(rule, TestCompletionRule::LogPattern { .. }) {
+        return;
+    }
+    let exited = server.lock().await.exited();
+    let poll = async {
+        loop {
+            let ctx = EvaluationContext { logs: server.lock().await.logs(), ..Default::default() };
+            match evaluate_rule(rule, &ctx) {
+                Ok(r) if !r.passed && r.reason.starts_with("success_regex") => {}
+                _ => return,
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::select! {
+        () = poll => {}
+        _ = exited => {}
+        () = abort.cancelled() => {}
+        () = tokio::time::sleep(limit) => {}
+    }
+}
+
+/// Why the run did not pass and who is to blame; `None` when it passed.
+fn judge(
+    bridge_job: bool,
+    report: Option<&ManhattanRunReport>,
+    results: &[InstanceResult],
+    rule_failure: Option<String>,
+) -> Option<(FailureKind, String)> {
+    // the cause first, not what fail_fast ended because of it
+    let failed = results
+        .iter()
+        .find(|r| !r.passed && r.state != InstanceState::Aborted)
+        .or_else(|| results.iter().find(|r| !r.passed));
+    if let Some(r) = failed.filter(|r| r.state == InstanceState::TimedOut) {
+        return Some((FailureKind::Timeout, r.reason.clone().unwrap_or_default()));
+    }
+    if bridge_job {
+        if let Some(j) = report.and_then(|r| r.real_jobs.iter().find(|j| !j.passed)) {
+            let end = j.end.as_deref().unwrap_or("?");
+            let kind = if end == "timeout" { FailureKind::Timeout } else { FailureKind::Manhattan };
+            return Some((kind, format!("the real job did not pass (end={end})")));
+        }
+        if let Some(s) = report.and_then(|r| r.suite.as_ref()) {
+            let infra = s.cases.iter().filter(|c| c.infra).count() + s.unknown;
+            let failed = s.failed.saturating_sub(s.cases.iter().filter(|c| c.infra).count());
+            if failed > 0 {
+                return Some((FailureKind::Manhattan, format!("{failed} suite case(s) failed")));
+            }
+            if infra > 0 {
+                return Some((FailureKind::Infrastructure, format!("{infra} suite case(s) could not be judged")));
+            }
+        }
+    }
+    if let Some(r) = failed {
+        return Some((FailureKind::Manhattan, r.reason.clone().unwrap_or_default()));
+    }
+    rule_failure.map(|r| (FailureKind::Manhattan, r))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -959,10 +1213,9 @@ async fn run_single_instance(
             asset_index: Some(profile.asset_index.clone()),
             access_token: access_token.clone(),
             ram_mb,
-            cpu_cores: Some(
-                inst.cpu_cores
-                    .unwrap_or(config.global_limits.default_cpu_cores_per_instance),
-            ),
+            cpus: Some(CpuSet::new(
+                0..inst.cpu_cores.unwrap_or(config.global_limits.default_cpu_cores_per_instance),
+            )),
             priority: config.global_limits.process_priority,
             connect_server: connect_server.clone(),
             timeout_secs,

@@ -1,0 +1,7 @@
+[21:04:37] [Server thread/INFO]: [STDOUT]: REAL_START job=job_001 sections=948 solid=38283 bots=16
+[21:05:37] [Server thread/INFO]: [Real] REAL_PROGRESS min=1 done=58 failed=0 total=948 solid_left=38283 cleared=0 deaths=0 status=ACTIVE
+[21:06:37] [Server thread/INFO]: [Real] REAL_PROGRESS min=2 done=61 failed=0 total=948 solid_left=38100 cleared=183 deaths=0 status=ACTIVE mspt=12.5 count_ms=3 players=16
+[03:31:40] [Server thread/INFO]: [Real] REAL_TASK task=dig kind=CLEAR_AREA start=2483 left=0 foreign=0 unbuildable=0 pass=true
+[03:31:40] [Server thread/INFO]: [STDOUT]: REAL_TASK task=dig kind=CLEAR_AREA start=2483 left=0 foreign=0 unbuildable=0 pass=true
+[03:31:40] [Server thread/INFO]: [Real] REAL_RESULT pass=true end=DONE seconds=1005 bots=16 done=432 failed=0 total=432 solid_start=2483 solid_left=0 deaths=0  job=1
+[03:31:40] [Server thread/INFO]: [STDOUT]: REAL_RESULT pass=true end=DONE seconds=1005 bots=16 done=432 failed=0 total=432 solid_start=2483 solid_left=0 deaths=0  job=1

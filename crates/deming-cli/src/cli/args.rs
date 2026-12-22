@@ -445,6 +445,18 @@ pub struct BotsRunArgs {
     /// Optional path to a `manhattan-suite-manifest` JSON file.
     #[arg(long, value_name = "PATH")]
     pub suite_manifest: Option<PathBuf>,
+    /// Optional `manhattan-suite-batch` file (many cases per server); its bots replace `--workers`.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["suite_manifest", "scenario", "real_project"])]
+    pub suite_batch: Option<PathBuf>,
+    /// Optional project file for one real Fleet job (`manhattan-real-project`).
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["suite_manifest", "scenario"])]
+    pub real_project: Option<PathBuf>,
+    /// Extra `server.properties` entry, e.g. `manhattan-real-timeout=1800` (repeatable; wins over the defaults).
+    #[arg(long = "server-prop", value_name = "KEY=VALUE")]
+    pub server_props: Vec<String>,
+    /// How often a dead Engine is started again.
+    #[arg(long, default_value_t = 0)]
+    pub engine_restarts: u32,
     /// Dedicated server RAM allocation in MiB.
     #[arg(long, default_value_t = 2048)]
     pub server_ram_mb: u64,

@@ -1,0 +1,26 @@
+[package]
+name = "deming-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Fake server and Engine programs, and the end-to-end tests that use them."
+
+[[bin]]
+name = "fake-server"
+path = "src/bin/fake_server.rs"
+
+[[bin]]
+name = "fake-engine"
+path = "src/bin/fake_engine.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+deming-core = { path = "../deming-core" }
+deming-engine = { path = "../deming-engine" }
+deming-runner = { path = "../deming-runner" }
+tokio = { workspace = true }
+uuid = { workspace = true }

@@ -627,6 +627,7 @@ async fn mcp_config_manhattan_engine_get_run_report_compare_and_resource() {
         ram_mb: None,
         worker_timeout_secs: None,
         env: BTreeMap::new(),
+        ..EngineSpec::default()
     };
     let (g1, _) = parse_engine_output(
         &engine_spec,
@@ -691,6 +692,7 @@ async fn mcp_config_manhattan_engine_get_run_report_compare_and_resource() {
                     ram_mb: None,
                     on_ready_commands: vec![],
                     test_rule: Some(TestCompletionRule::ExitCodeZero),
+                    ..ServerSpec::default()
                 }),
                 timeout_secs: 60,
                 fail_fast: true,

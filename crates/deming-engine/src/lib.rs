@@ -10,5 +10,5 @@ pub use helpers::{
 pub use orchestrator::engines::{apply_engine_binary_override, resolve_engine_binary};
 pub use orchestrator::{
     execute_job, execute_job_with_ipc, execute_job_with_ipc_options, execute_job_with_options,
-    InstanceRegisteredCallback, JobExecutionOptions, RunInitializedCallback,
+    InstanceRegisteredCallback, JobExecutionOptions, PreparedServer, RunInitializedCallback,
 };

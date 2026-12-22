@@ -429,6 +429,7 @@ fn test_manhattan_report_persistence_zip_and_backfill() {
         ram_mb: None,
         worker_timeout_secs: None,
         env: BTreeMap::new(),
+        ..EngineSpec::default()
     });
     let (group, _) = deming_core::parse_engine_output(
         &m1.spec.engines[0],

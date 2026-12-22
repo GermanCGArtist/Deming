@@ -10,6 +10,7 @@ members = [
     "crates/deming-engine",
     "crates/deming-cli",
     "crates/deming-gui",
+    "crates/deming-testkit",
 ]
 
 [workspace.package]

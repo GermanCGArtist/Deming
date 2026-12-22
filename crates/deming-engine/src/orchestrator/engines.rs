@@ -7,12 +7,13 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use deming_core::{
-    parse_engine_output, AccountRef, EngineGroupReport, EngineMode, EngineOutputAccumulator,
-    EngineSpec, InstanceResult, InstanceState, RunEvent, TestJobSpec,
+    AccountRef, EngineGroupReport, EngineMode, EngineOutputAccumulator, EngineSpec, InstanceResult,
+    InstanceState, ProcessPriority, RunEvent, TestJobSpec,
 };
-use deming_runner::JobHandle;
+use deming_runner::{configure_tokio_child, CpuSet, JobHandle};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{watch, Semaphore};
 
 use super::*;
 
@@ -105,12 +106,16 @@ fn check(config: &DemingConfig, job: &TestJobSpec) -> Result<HashMap<String, Pat
                     e.effective_require_fleet(),
                     "worker mode requires require_fleet=true"
                 );
-                if let Some(manifest) = srv.server_properties.get("manhattan-suite-manifest") {
-                    ensure!(
-                        !manifest.trim().is_empty(),
-                        "manhattan-suite-manifest server property cannot be empty"
-                    );
+                for key in super::BRIDGE_PROPERTIES {
+                    if let Some(value) = srv.server_properties.get(key) {
+                        ensure!(!value.trim().is_empty(), "{key} server property cannot be empty");
+                    }
                 }
+                // between two projects the bridge waits for a file only Manhattan's own harness writes
+                ensure!(
+                    !srv.server_properties.get("manhattan-real-project").is_some_and(|p| p.contains(';')),
+                    "manhattan-real-project must name one project"
+                );
             }
         }
 
@@ -169,410 +174,380 @@ pub fn apply_engine_binary_override(job: &mut TestJobSpec, binary: Option<&Path>
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run(
-    run_id: Uuid,
-    spec: EngineSpec,
-    binary: PathBuf,
-    port: u16,
-    run_instances_root: PathBuf,
-    timeout_secs: u64,
-    scheduler: Arc<ResourceScheduler>,
-    run_abort: Arc<AbortHandle>,
-    event_tx: mpsc::UnboundedSender<RunEvent>,
-    on_instance_registered: Option<InstanceRegisteredCallback>,
-) -> (InstanceResult, EngineGroupReport) {
-    let dir = run_instances_root.join(&spec.id);
-    let eng_abort = AbortHandle::new();
-    if let Some(ref cb) = on_instance_registered {
-        cb(&spec.id, eng_abort.clone(), &dir);
-    }
-
-    let run_abort_link = Arc::clone(&run_abort);
-    let eng_abort_link = eng_abort.clone();
-    let abort_link_task = tokio::spawn(async move {
-        run_abort_link.cancelled().await;
-        let _ = eng_abort_link.abort();
-    });
-
-    let mode = spec.resolved_mode();
-    let ram_mb = spec.effective_ram_mb();
-    let start = Utc::now();
-
-    emit_instance_state(
-        &event_tx,
-        run_id,
-        &spec.id,
-        InstanceState::Starting,
-        Some(format!(
-            "acquiring scheduler slot ({ram_mb} MiB) for Manhattan {} ({} worker(s))",
-            mode.as_cli_arg(),
-            spec.workers.len()
-        )),
-    );
-
-    let _permit = match scheduler.acquire(ram_mb, Some(&eng_abort)).await {
-        Ok(p) => p,
-        Err(e) => {
-            abort_link_task.abort();
-            let reason = format!("scheduler acquire failed: {e}");
-            let state = if eng_abort.is_aborted() || run_abort.is_aborted() {
-                InstanceState::Aborted
-            } else {
-                InstanceState::Failed
-            };
-            let end = Utc::now();
-            emit_instance_state(&event_tx, run_id, &spec.id, state, Some(reason.clone()));
-            let (group, _) = parse_engine_output(&spec, "", None, Some(0), Some(reason.clone()));
-            let res = InstanceResult {
-                instance_id: spec.id,
-                state,
-                exit_code: None,
-                passed: false,
-                reason: Some(reason),
-                started_at: Some(start),
-                finished_at: Some(end),
-                log_path: None,
-                screenshots: Vec::new(),
-                duration_ms: Some((end - start).num_milliseconds().max(0) as u64),
-                attempts: 1,
-            };
-            return (res, group);
-        }
-    };
-
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        abort_link_task.abort();
-        let reason = format!("failed to create engine dir {}: {e}", dir.display());
-        emit_instance_state(
-            &event_tx,
-            run_id,
-            &spec.id,
-            InstanceState::Failed,
-            Some(reason.clone()),
-        );
-        let (group, _) = parse_engine_output(&spec, "", None, Some(0), Some(reason.clone()));
-        let end = Utc::now();
-        return (
-            InstanceResult {
-                instance_id: spec.id,
-                state: InstanceState::Failed,
-                exit_code: None,
-                passed: false,
-                reason: Some(reason),
-                started_at: Some(start),
-                finished_at: Some(end),
-                log_path: None,
-                screenshots: Vec::new(),
-                duration_ms: Some((end - start).num_milliseconds().max(0) as u64),
-                attempts: 1,
-            },
-            group,
-        );
-    }
-
-    let mut cmd = tokio::process::Command::new(&binary);
-    cmd.arg(mode.as_cli_arg())
-        .arg(port.to_string())
-        .args(&spec.workers)
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    if mode == EngineMode::Worker && !spec.env.contains_key("MANHATTAN_WORKER_TIMEOUT_SECS") {
-        let worker_timeout = spec.worker_timeout_secs.unwrap_or(timeout_secs);
-        cmd.env("MANHATTAN_WORKER_TIMEOUT_SECS", worker_timeout.to_string());
-    }
-    if !spec.env.is_empty() {
-        cmd.envs(&spec.env);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            abort_link_task.abort();
-            let reason = format!("failed to spawn '{}': {e}", binary.display());
-            emit_instance_state(
-                &event_tx,
-                run_id,
-                &spec.id,
-                InstanceState::Failed,
-                Some(reason.clone()),
-            );
-            let (group, _) = parse_engine_output(&spec, "", None, Some(0), Some(reason.clone()));
-            let end = Utc::now();
-            return (
-                InstanceResult {
-                    instance_id: spec.id,
-                    state: InstanceState::Failed,
-                    exit_code: None,
-                    passed: false,
-                    reason: Some(reason),
-                    started_at: Some(start),
-                    finished_at: Some(end),
-                    log_path: None,
-                    screenshots: Vec::new(),
-                    duration_ms: Some((end - start).num_milliseconds().max(0) as u64),
-                    attempts: 1,
-                },
-                group,
-            );
-        }
-    };
-
-    let job_handle = JobHandle::new().ok();
-    if let Some(ref jh) = job_handle {
-        let _ = jh.assign_tokio_child(&child);
-    }
-
-    let pid = child.id();
-    emit_instance_state(
-        &event_tx,
-        run_id,
-        &spec.id,
-        InstanceState::Running,
-        Some(match pid {
-            Some(p) => format!("running {} (pid {p})", mode.as_cli_arg()),
-            None => format!("running {}", mode.as_cli_arg()),
-        }),
-    );
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let total_workers = spec.workers.len() as u64;
-
-    let tx_out = event_tx.clone();
-    let id_out = spec.id.clone();
-    let mut accumulator = EngineOutputAccumulator::new(&spec);
-    let stdout_task = tokio::spawn(async move {
-        let mut ready_workers = HashSet::new();
-        let mut done_workers = HashSet::new();
-        let mut chunks_done = 0u64;
-        if let Some(out) = stdout_pipe {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                accumulator.push_line(&line);
-                emit_live_progress(
-                    &tx_out,
-                    run_id,
-                    &id_out,
-                    &line,
-                    total_workers,
-                    &mut ready_workers,
-                    &mut done_workers,
-                    &mut chunks_done,
-                );
-                let _ = tx_out.send(RunEvent::LogLine {
-                    run_id,
-                    source: id_out.clone(),
-                    line,
-                    timestamp: Utc::now(),
-                });
-            }
-        }
-        accumulator
-    });
-
-    let tx_err = event_tx.clone();
-    let id_err = spec.id.clone();
-    let stderr_log_path = dir.join("stderr.log");
-    let stderr_task = tokio::spawn(async move {
-        let mut stderr_file = std::fs::File::create(&stderr_log_path)
-            .ok()
-            .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
-        if let Some(err) = stderr_pipe {
-            let mut reader = BufReader::new(err).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(ref mut f) = stderr_file {
-                    let _ = writeln!(f, "{line}");
-                }
-                let _ = tx_err.send(RunEvent::LogLine {
-                    run_id,
-                    source: id_err.clone(),
-                    line,
-                    timestamp: Utc::now(),
-                });
-            }
-        }
-        if let Some(ref mut f) = stderr_file {
-            let _ = f.flush();
-        }
-    });
-
-    let mut exit_code: Option<i32> = None;
-    let mut timed_out = false;
-    let mut aborted = false;
-    let mut process_err: Option<String> = None;
-
-    let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs.max(1)));
-    tokio::pin!(deadline);
-
-    tokio::select! {
-        wait_res = child.wait() => {
-            match wait_res {
-                Ok(status) => {
-                    exit_code = status.code();
-                    if !status.success() {
-                        process_err = Some(format!("Engine exited with {status}"));
-                    }
-                }
-                Err(e) => {
-                    process_err = Some(format!("Engine wait error: {e}"));
-                }
-            }
-        }
-        _ = eng_abort.cancelled() => {
-            aborted = true;
-            process_err = Some("aborted".to_string());
-            if let Some(ref jh) = job_handle {
-                let _ = jh.terminate_all();
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-        _ = &mut deadline => {
-            timed_out = true;
-            process_err = Some(format!("Engine timed out after {timeout_secs}s"));
-            if let Some(ref jh) = job_handle {
-                let _ = jh.terminate_all();
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-    }
-
-    abort_link_task.abort();
-
-    let accumulator = stdout_task
-        .await
-        .unwrap_or_else(|_| EngineOutputAccumulator::new(&spec));
-    let _ = stderr_task.await;
-
-    let end = Utc::now();
-    let duration_ms = (end - start).num_milliseconds().max(0) as u64;
-
-    let (group_report, eval_res) =
-        accumulator.finish(exit_code, Some(duration_ms), process_err);
-
-    let passed = eval_res.is_ok();
-    let reason = eval_res.err();
-    let state = if aborted || run_abort.is_aborted() {
-        InstanceState::Aborted
-    } else if timed_out {
-        InstanceState::TimedOut
-    } else if passed {
-        InstanceState::Passed
-    } else {
-        InstanceState::Failed
-    };
-
-    let eval_msg = reason
-        .clone()
-        .unwrap_or_else(|| format!("{} worker(s) passed", group_report.workers.len()));
-    let _ = event_tx.send(RunEvent::TestEvaluated {
-        run_id,
-        instance_id: spec.id.clone(),
-        passed,
-        reason: eval_msg.clone(),
-        timestamp: end,
-    });
-    emit_instance_state(&event_tx, run_id, &spec.id, state, Some(eval_msg));
-
-    let res = InstanceResult {
-        instance_id: spec.id,
-        state,
-        exit_code,
-        passed,
-        reason,
-        started_at: Some(start),
-        finished_at: Some(end),
-        log_path: Some(Path::new("instances").join(&group_report.engine_id).join("latest.log")),
-        screenshots: Vec::new(),
-        duration_ms: Some(duration_ms),
-        attempts: 1,
-    };
-    (res, group_report)
+/// Why the orchestrator ends the Engines before they exit by themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineStop {
+    /// The server reported its result: exit within the grace period.
+    Finished { grace: Duration },
+    /// The server is gone.
+    ServerGone,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_live_progress(
-    tx: &mpsc::UnboundedSender<RunEvent>,
-    run_id: Uuid,
-    engine_id: &str,
-    line: &str,
-    total_workers: u64,
-    ready_workers: &mut HashSet<String>,
-    done_workers: &mut HashSet<String>,
-    chunks_done: &mut u64,
-) {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('{') {
-        return;
+/// Everything one Engine process group needs.
+pub(crate) struct EngineRun {
+    pub run_id: Uuid,
+    pub spec: EngineSpec,
+    pub binary: PathBuf,
+    pub port: u16,
+    pub instances_root: PathBuf,
+    pub timeout_secs: u64,
+    pub cpus: Option<CpuSet>,
+    pub priority: ProcessPriority,
+    pub abort: Arc<AbortHandle>,
+    pub stop: watch::Receiver<Option<EngineStop>>,
+    pub event_tx: mpsc::UnboundedSender<RunEvent>,
+    pub log_permits: Option<Arc<Semaphore>>,
+    pub on_registered: Option<InstanceRegisteredCallback>,
+}
+
+/// How one Engine process ended.
+enum ProcessEnd {
+    Exited(std::process::ExitStatus),
+    WaitError(std::io::Error),
+    Stopped(EngineStop),
+    Aborted,
+    TimedOut,
+}
+
+/// State of one engine group that outlives a restart of its process.
+struct EngineOutput {
+    acc: EngineOutputAccumulator,
+    progress: LiveProgress,
+}
+
+impl EngineRun {
+    fn state(&self, state: InstanceState, message: impl Into<String>) {
+        emit_instance_state(&self.event_tx, self.run_id, &self.spec.id, state, Some(message.into()));
     }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return;
-    };
-    let Some(event) = val.get("event").and_then(Value::as_str) else {
-        return;
-    };
-    let worker = val.get("worker").and_then(Value::as_str).unwrap_or("");
-    match event {
-        "ready" => {
-            if !worker.is_empty() {
-                ready_workers.insert(worker.to_string());
+
+    fn command(&self, dir: &Path) -> tokio::process::Command {
+        let mode = self.spec.resolved_mode();
+        let mut cmd = tokio::process::Command::new(&self.binary);
+        cmd.arg(mode.as_cli_arg())
+            .arg(self.port.to_string())
+            .args(&self.spec.workers)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if mode == EngineMode::Worker && !self.spec.env.contains_key("MANHATTAN_WORKER_TIMEOUT_SECS") {
+            let secs = self.spec.worker_timeout_secs.unwrap_or(self.timeout_secs);
+            cmd.env("MANHATTAN_WORKER_TIMEOUT_SECS", secs.to_string());
+        }
+        cmd.envs(&self.spec.env);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd
+    }
+
+    async fn log_line(&self, line: String) {
+        if let Some(permits) = &self.log_permits {
+            if let Ok(p) = permits.acquire().await {
+                p.forget();
             }
-            let _ = tx.send(RunEvent::Progress {
-                timestamp: Utc::now(),
-                run_id: run_id.to_string(),
-                instance_id: Some(engine_id.to_string()),
-                phase: "workers_ready".to_string(),
-                completed: ready_workers.len() as u64,
-                total: total_workers,
-                message: Some(format!("{}/{} bot(s) ready", ready_workers.len(), total_workers)),
-            });
         }
-        "chunk_done" => {
-            *chunks_done = chunks_done.saturating_add(1);
-            let key = val.get("chunkKey").and_then(Value::as_str).unwrap_or("");
-            let _ = tx.send(RunEvent::Progress {
-                timestamp: Utc::now(),
-                run_id: run_id.to_string(),
-                instance_id: Some(engine_id.to_string()),
-                phase: "chunks_done".to_string(),
-                completed: *chunks_done,
-                total: 0,
-                message: Some(format!("{worker} completed chunk {key}")),
-            });
-        }
-        "suite_run" => {
-            let case_id = val.get("caseId").and_then(Value::as_str).unwrap_or("");
-            let _ = tx.send(RunEvent::Progress {
-                timestamp: Utc::now(),
-                run_id: run_id.to_string(),
-                instance_id: Some(engine_id.to_string()),
-                phase: "suite_case".to_string(),
-                completed: 0,
-                total: 0,
-                message: Some(format!("{worker} running {case_id}")),
-            });
-        }
-        "probe_passed" | "worker_done" => {
-            if !worker.is_empty() {
-                done_workers.insert(worker.to_string());
+        let _ = self.event_tx.send(RunEvent::LogLine {
+            run_id: self.run_id,
+            source: self.spec.id.clone(),
+            line,
+            timestamp: Utc::now(),
+        });
+    }
+
+    async fn read_stdout(&self, pipe: tokio::process::ChildStdout, out: &mut EngineOutput) {
+        let mut reader = BufReader::new(pipe);
+        let mut raw = Vec::new();
+        while let Some(line) = next_line(&mut reader, &mut raw).await {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+                    out.acc.push_event(&event);
+                    out.progress.push(self, &event);
+                }
             }
-            let _ = tx.send(RunEvent::Progress {
-                timestamp: Utc::now(),
-                run_id: run_id.to_string(),
-                instance_id: Some(engine_id.to_string()),
-                phase: "workers_done".to_string(),
-                completed: done_workers.len() as u64,
-                total: total_workers,
-                message: Some(format!("{}/{} bot(s) finished", done_workers.len(), total_workers)),
-            });
+            self.log_line(line).await;
         }
-        _ => {}
+    }
+
+    async fn read_stderr(&self, pipe: tokio::process::ChildStderr, path: &Path) {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
+        let mut reader = BufReader::new(pipe);
+        let mut raw = Vec::new();
+        while let Some(line) = next_line(&mut reader, &mut raw).await {
+            if let Some(f) = &mut file {
+                let _ = writeln!(f, "{line}");
+            }
+            self.log_line(line).await;
+        }
+    }
+
+    /// Runs one process to its end. Its output is read completely before this returns.
+    async fn run_process(
+        &self,
+        dir: &Path,
+        deadline: tokio::time::Instant,
+        out: &mut EngineOutput,
+    ) -> Result<ProcessEnd> {
+        let mut child = self
+            .command(dir)
+            .spawn()
+            .with_context(|| format!("failed to spawn '{}'", self.binary.display()))?;
+        // without the Job Object a crash of Deming would leave the Engine behind
+        let job = JobHandle::new().and_then(|j| j.assign_tokio_child(&child).map(|()| j));
+        let job = match job.and_then(|j| {
+            configure_tokio_child(&child, self.cpus.as_ref(), self.priority).map(|()| j)
+        }) {
+            Ok(j) => j,
+            Err(e) => {
+                // an Engine that already exited cannot be configured: its exit code says more
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Ok(ProcessEnd::Exited(status));
+                }
+                let _ = child.kill().await;
+                return Err(e.into());
+            }
+        };
+        self.state(
+            InstanceState::Running,
+            match child.id() {
+                Some(p) => format!("running {} (pid {p})", self.spec.resolved_mode().as_cli_arg()),
+                None => format!("running {}", self.spec.resolved_mode().as_cli_arg()),
+            },
+        );
+
+        let stdout = child.stdout.take().context("Engine stdout is not piped")?;
+        let stderr = child.stderr.take().context("Engine stderr is not piped")?;
+        let stderr_path = dir.join("stderr.log");
+        let mut stop = self.stop.clone();
+
+        let wait = async {
+            let end = tokio::select! {
+                status = child.wait() => match status {
+                    Ok(s) => ProcessEnd::Exited(s),
+                    Err(e) => ProcessEnd::WaitError(e),
+                },
+                () = self.abort.cancelled() => ProcessEnd::Aborted,
+                () = tokio::time::sleep_until(deadline) => ProcessEnd::TimedOut,
+                reason = stopped(&mut stop) => {
+                    if let EngineStop::Finished { grace } = reason {
+                        let _ = tokio::time::timeout(grace, child.wait()).await;
+                    }
+                    ProcessEnd::Stopped(reason)
+                }
+            };
+            let _ = job.terminate_all();
+            let _ = child.kill().await;
+            end
+        };
+        let ((), (), end) = tokio::join!(
+            self.read_stdout(stdout, out),
+            self.read_stderr(stderr, &stderr_path),
+            wait
+        );
+        Ok(end)
+    }
+
+    /// Runs the group, restarting a dead Engine as often as its spec allows.
+    pub(crate) async fn run(mut self) -> (InstanceResult, EngineGroupReport) {
+        let dir = self.instances_root.join(&self.spec.id);
+        let run_abort = Arc::clone(&self.abort);
+        let own_abort = Arc::new(AbortHandle::new());
+        if let Some(cb) = &self.on_registered {
+            cb(&self.spec.id, (*own_abort).clone(), &dir);
+        }
+        let link = {
+            let own = Arc::clone(&own_abort);
+            tokio::spawn(async move {
+                run_abort.cancelled().await;
+                let _ = own.abort();
+            })
+        };
+        self.abort = own_abort;
+
+        let start = Utc::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(self.timeout_secs.max(1));
+        let mut out = EngineOutput {
+            acc: EngineOutputAccumulator::new(&self.spec),
+            progress: LiveProgress::default(),
+        };
+        let mut restarts = 0;
+        self.state(
+            InstanceState::Starting,
+            format!(
+                "starting Manhattan {} ({} worker(s))",
+                self.spec.resolved_mode().as_cli_arg(),
+                self.spec.workers.len()
+            ),
+        );
+        let end = loop {
+            let end = match std::fs::create_dir_all(&dir) {
+                Ok(()) => self.run_process(&dir, deadline, &mut out).await,
+                Err(e) => Err(anyhow::Error::from(e).context(format!("engine dir {}", dir.display()))),
+            };
+            let died = matches!(end, Ok(ProcessEnd::Exited(_) | ProcessEnd::WaitError(_)));
+            if !died || restarts >= self.spec.restarts || self.server_ended().await {
+                break end;
+            }
+            restarts += 1;
+            let code = match &end {
+                Ok(ProcessEnd::Exited(s)) => s.to_string(),
+                _ => "unknown".to_string(),
+            };
+            self.state(InstanceState::Starting, format!("Engine ended ({code}), restart {restarts}"));
+        };
+        link.abort();
+        self.report(out.acc, end, restarts, start, self.server_result_seen())
+    }
+
+    fn server_result_seen(&self) -> bool {
+        matches!(*self.stop.borrow(), Some(EngineStop::Finished { .. }))
+    }
+
+    /// Whether the server has nothing left to do for a restarted Engine. The Engine often exits a moment before
+    /// the server's last line is read.
+    async fn server_ended(&self) -> bool {
+        let mut stop = self.stop.clone();
+        tokio::time::timeout(Duration::from_secs(1), stopped(&mut stop)).await.is_ok()
+    }
+
+    fn report(
+        &self,
+        acc: EngineOutputAccumulator,
+        end: Result<ProcessEnd>,
+        restarts: u32,
+        start: chrono::DateTime<Utc>,
+        result_seen: bool,
+    ) -> (InstanceResult, EngineGroupReport) {
+        let finished_at = Utc::now();
+        let duration_ms = (finished_at - start).num_milliseconds().max(0) as u64;
+        let mut exit_code = None;
+        let error = match &end {
+            Ok(ProcessEnd::Exited(status)) => {
+                exit_code = status.code();
+                (!status.success()).then(|| format!("Engine exited with {status}"))
+            }
+            Ok(ProcessEnd::WaitError(e)) => Some(format!("Engine wait error: {e}")),
+            Ok(ProcessEnd::Stopped(EngineStop::ServerGone)) => Some("the server exited".to_string()),
+            Ok(ProcessEnd::Stopped(EngineStop::Finished { .. })) => None,
+            Ok(ProcessEnd::Aborted) => Some("aborted".to_string()),
+            Ok(ProcessEnd::TimedOut) => Some(format!("Engine timed out after {}s", self.timeout_secs)),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        let (mut group, verified) = acc.finish(exit_code, Some(duration_ms), error);
+        group.restarts = restarts;
+        // once the server has judged the work, a missing farewell from the Engine means nothing
+        let judged = result_seen && !matches!(end, Ok(ProcessEnd::Aborted | ProcessEnd::TimedOut));
+        if judged {
+            group.passed = true;
+            group.reason = None;
+        }
+        let passed = judged || verified.is_ok();
+        let reason = if judged { None } else { verified.err() };
+        let state = match &end {
+            Ok(ProcessEnd::Aborted) => InstanceState::Aborted,
+            Ok(ProcessEnd::TimedOut) => InstanceState::TimedOut,
+            _ if passed => InstanceState::Passed,
+            _ => InstanceState::Failed,
+        };
+        let message = reason.clone().unwrap_or_else(|| {
+            if judged {
+                "the server reported its result".to_string()
+            } else {
+                format!("{} worker(s) passed", group.workers.len())
+            }
+        });
+        let _ = self.event_tx.send(RunEvent::TestEvaluated {
+            run_id: self.run_id,
+            instance_id: self.spec.id.clone(),
+            passed,
+            reason: message.clone(),
+            timestamp: finished_at,
+        });
+        self.state(state, message);
+        let result = InstanceResult {
+            instance_id: self.spec.id.clone(),
+            state,
+            exit_code,
+            passed,
+            reason,
+            started_at: Some(start),
+            finished_at: Some(finished_at),
+            log_path: Some(Path::new("instances").join(&self.spec.id).join("latest.log")),
+            screenshots: Vec::new(),
+            duration_ms: Some(duration_ms),
+            attempts: restarts + 1,
+        };
+        (result, group)
+    }
+}
+
+/// Waits for a stop order; pending forever when none can come any more.
+async fn stopped(rx: &mut watch::Receiver<Option<EngineStop>>) -> EngineStop {
+    loop {
+        if let Some(s) = *rx.borrow_and_update() {
+            return s;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Next output line. Invalid UTF-8 is replaced: it must not end the log.
+async fn next_line(reader: &mut (impl AsyncBufReadExt + Unpin), raw: &mut Vec<u8>) -> Option<String> {
+    raw.clear();
+    match reader.read_until(b'\n', raw).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8_lossy(raw).trim_end_matches(['\r', '\n']).to_string()),
+    }
+}
+
+/// Counters behind the live progress events of one engine group.
+#[derive(Default)]
+struct LiveProgress {
+    ready: HashSet<String>,
+    done: HashSet<String>,
+    chunks: u64,
+}
+
+impl LiveProgress {
+    fn push(&mut self, run: &EngineRun, event: &Value) {
+        let text = |key: &str| event.get(key).and_then(Value::as_str).unwrap_or("");
+        let worker = text("worker");
+        let total = run.spec.workers.len() as u64;
+        let (phase, completed, total, message) = match text("event") {
+            "ready" => {
+                self.ready.insert(worker.to_string());
+                let n = self.ready.len() as u64;
+                ("workers_ready", n, total, format!("{n}/{total} bot(s) ready"))
+            }
+            "chunk_done" => {
+                self.chunks += 1;
+                ("chunks_done", self.chunks, 0, format!("{worker} completed chunk {}", text("chunkKey")))
+            }
+            "suite_run" => ("suite_case", 0, 0, format!("{worker} running {}", text("caseId"))),
+            "probe_passed" | "worker_done" => {
+                self.done.insert(worker.to_string());
+                let n = self.done.len() as u64;
+                ("workers_done", n, total, format!("{n}/{total} bot(s) finished"))
+            }
+            _ => return,
+        };
+        let _ = run.event_tx.send(RunEvent::Progress {
+            timestamp: Utc::now(),
+            run_id: run.run_id.to_string(),
+            instance_id: Some(run.spec.id.clone()),
+            phase: phase.to_string(),
+            completed,
+            total,
+            message: Some(message),
+        });
     }
 }
 
@@ -603,6 +578,7 @@ mod tests {
                 ram_mb: None,
                 worker_timeout_secs: None,
                 env: BTreeMap::new(),
+                ..EngineSpec::default()
             }],
             instances: vec![],
             matrix: None,
@@ -619,6 +595,7 @@ mod tests {
                 ram_mb: None,
                 on_ready_commands: vec![],
                 test_rule: None,
+                ..ServerSpec::default()
             }),
             timeout_secs: 30,
             fail_fast: true,
@@ -683,6 +660,7 @@ mod tests {
             ram_mb: None,
             worker_timeout_secs: None,
             env: BTreeMap::new(),
+            ..EngineSpec::default()
         });
         assert!(check(&cfg, &spec).is_err());
 
@@ -736,27 +714,27 @@ mod tests {
             ram_mb: Some(256),
             worker_timeout_secs: Some(15),
             env: BTreeMap::new(),
+            ..EngineSpec::default()
         };
 
-        let scheduler = Arc::new(ResourceScheduler::from_limits(
-            &deming_core::GlobalResourceLimits::default(),
-        ));
-        let abort = Arc::new(AbortHandle::new());
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let run_id = Uuid::new_v4();
-
-        let (res, report) = run(
-            run_id,
+        let (_stop_tx, stop) = watch::channel(None);
+        let (res, report) = EngineRun {
+            run_id: Uuid::new_v4(),
             spec,
-            bin,
-            25565,
-            temp_dir.join("instances"),
-            30,
-            scheduler,
-            abort,
-            tx,
-            None,
-        )
+            binary: bin,
+            port: 25565,
+            instances_root: temp_dir.join("instances"),
+            timeout_secs: 30,
+            cpus: None,
+            priority: ProcessPriority::Normal,
+            abort: Arc::new(AbortHandle::new()),
+            stop,
+            event_tx: tx,
+            log_permits: None,
+            on_registered: None,
+        }
+        .run()
         .await;
 
         assert!(res.passed, "expected pass, got reason={:?}", res.reason);

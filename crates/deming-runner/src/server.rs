@@ -12,11 +12,13 @@ use chrono::Utc;
 use deming_core::{DemingError, ProcessPriority, Result, RunEvent, ServerSpec};
 use regex::Regex;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::cpu::CpuSet;
+use crate::log_buffer::LogBuffer;
 use crate::scheduler::AbortHandle;
 use crate::win_job::{configure_tokio_child, JobHandle};
 use crate::{absolutize_executable, absolutize_path};
@@ -60,6 +62,28 @@ pub fn write_server_properties(
     Ok(path)
 }
 
+/// Forwards selected server log lines to a consumer that may be slower than the server.
+#[derive(Debug, Clone)]
+pub struct LineTap {
+    /// Lines to forward; the rest never enter the queue.
+    pub filter: fn(&str) -> bool,
+    /// Bounded queue: a full one slows the reader down, no line is lost.
+    pub tx: mpsc::Sender<String>,
+}
+
+/// Optional observers of a server's log.
+#[derive(Debug, Clone, Default)]
+pub struct ServerHooks {
+    /// A line for which this returns `true` says that the server's work is over.
+    pub is_end_line: Option<fn(&str) -> bool>,
+    /// A line for which this returns `true` during startup means the server can never get ready.
+    pub is_fatal_line: Option<fn(&str) -> bool>,
+    /// Consumer of selected lines.
+    pub tap: Option<LineTap>,
+    /// One permit per log line on its way to the event writer, given back when it is written.
+    pub log_permits: Option<Arc<Semaphore>>,
+}
+
 /// Configuration required to launch a local dedicated server process.
 #[derive(Debug, Clone)]
 pub struct ServerLaunchConfig {
@@ -79,12 +103,14 @@ pub struct ServerLaunchConfig {
     pub spec: ServerSpec,
     /// Allocated RAM in MiB (`-Xmx{ram_mb}M`).
     pub ram_mb: u64,
-    /// Optional CPU core affinity limit.
-    pub cpu_cores: Option<usize>,
+    /// Logical CPUs the server may use (`None`: all).
+    pub cpus: Option<CpuSet>,
     /// OS process scheduling priority.
     pub priority: ProcessPriority,
     /// Maximum seconds to wait for `ready_pattern` before failing startup.
     pub startup_timeout_secs: u64,
+    /// Observers of the server's log.
+    pub hooks: ServerHooks,
 }
 
 impl ServerLaunchConfig {
@@ -92,7 +118,18 @@ impl ServerLaunchConfig {
     /// to absolute paths so `current_dir` in `server_dir` never breaks relative references.
     pub fn build_args(&self) -> Vec<String> {
         let mut args = Vec::new();
-        let resolved_jvm = absolutize_classpath_in_args(&self.jvm_args);
+        let mut resolved_jvm = absolutize_classpath_in_args(&self.jvm_args);
+        // the spec's arguments come last: they may override the defaults, but must precede -jar / the main class
+        if self.is_java() {
+            let mut own = Vec::new();
+            if let Some(tmp) = &self.spec.temp_dir {
+                let tmp = absolutize_path(tmp);
+                own.push(format!("-Djava.io.tmpdir={}", tmp.display()));
+                own.push(format!("-Djdk.net.unixdomain.tmpdir={}", tmp.display()));
+            }
+            own.extend(self.spec.jvm_args.iter().cloned());
+            resolved_jvm.extend(own);
+        }
         if let Some(jar) = &self.server_jar {
             if self.ram_mb > 0 {
                 let xms = self.ram_mb.min(512).max(128.min(self.ram_mb));
@@ -112,6 +149,13 @@ impl ServerLaunchConfig {
             args.extend(self.program_args.iter().cloned());
         }
         args
+    }
+}
+
+impl ServerLaunchConfig {
+    /// `java` with either a server jar or a classpath, as opposed to another program (tests).
+    fn is_java(&self) -> bool {
+        self.server_jar.is_some() || self.jvm_args.iter().any(|a| a == "-cp" || a == "-classpath")
     }
 }
 
@@ -139,14 +183,114 @@ fn absolutize_classpath_in_args(args: &[String]) -> Vec<String> {
     out
 }
 
+/// How a server process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerExit {
+    pub code: Option<i32>,
+}
+
 /// Handle to a running dedicated server process contained inside a [`JobHandle`].
 pub struct ServerProcess {
     port: u16,
+    pid: Option<u32>,
     job: Arc<JobHandle>,
-    child: Child,
+    kill: Arc<Notify>,
+    exit: watch::Receiver<Option<ServerExit>>,
+    end_line: watch::Receiver<Option<String>>,
     stdin: Option<ChildStdin>,
-    logs: Arc<Mutex<Vec<String>>>,
+    logs: Arc<Mutex<LogBuffer>>,
     tail_tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        if self.exit.borrow().is_none() {
+            self.terminate();
+        }
+    }
+}
+
+/// Waits until `rx` holds a value; pending forever if the sender is gone without one.
+async fn wait_some<T: Clone>(mut rx: watch::Receiver<Option<T>>) -> T {
+    loop {
+        if let Some(v) = rx.borrow_and_update().clone() {
+            return v;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Tells `start` once that the server is ready, or why it never will be.
+type ReadySender = oneshot::Sender<std::result::Result<(), String>>;
+
+/// Reads one output stream of the server line by line.
+struct LineReader {
+    run_id: Uuid,
+    ready: Regex,
+    ready_tx: Arc<Mutex<Option<ReadySender>>>,
+    end_tx: Arc<watch::Sender<Option<String>>>,
+    logs: Arc<Mutex<LogBuffer>>,
+    events: Option<mpsc::UnboundedSender<RunEvent>>,
+    hooks: ServerHooks,
+}
+
+impl LineReader {
+    fn signal_ready(&self, result: std::result::Result<(), String>) {
+        if let Some(tx) = self.ready_tx.lock().ok().and_then(|mut g| g.take()) {
+            let _ = tx.send(result);
+        }
+    }
+
+    async fn run(self, stream: impl tokio::io::AsyncRead + Unpin) {
+        let mut reader = BufReader::new(stream);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            // bytes, not lines(): one invalid UTF-8 byte must not end the log
+            match reader.read_until(b'\n', &mut raw).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&raw).trim_end_matches(['\r', '\n']).to_string();
+            if self.ready.is_match(&line) {
+                self.signal_ready(Ok(()));
+            } else if self.hooks.is_fatal_line.is_some_and(|f| f(&line)) {
+                self.signal_ready(Err(line.clone()));
+            }
+            if let Some(tap) = &self.hooks.tap {
+                if (tap.filter)(&line) {
+                    let _ = tap.tx.send(line.clone()).await;
+                }
+            }
+            if let Ok(mut buf) = self.logs.lock() {
+                buf.push(line.clone());
+            }
+            if self.hooks.is_end_line.is_some_and(|f| f(&line)) {
+                self.end_tx.send_if_modified(|v| {
+                    let first = v.is_none();
+                    if first {
+                        *v = Some(line.clone());
+                    }
+                    first
+                });
+            }
+            if let Some(tx) = &self.events {
+                if let Some(permits) = &self.hooks.log_permits {
+                    if let Ok(p) = permits.acquire().await {
+                        p.forget();
+                    }
+                }
+                let _ = tx.send(RunEvent::LogLine {
+                    run_id: self.run_id,
+                    source: "server".to_string(),
+                    line,
+                    timestamp: Utc::now(),
+                });
+            }
+        }
+    }
 }
 
 impl ServerProcess {
@@ -187,6 +331,10 @@ impl ServerProcess {
             &config.spec.server_properties,
         )?;
 
+        if let Some(tmp) = &config.spec.temp_dir {
+            fs::create_dir_all(tmp)?;
+        }
+
         let job = Arc::new(JobHandle::new()?);
         abort.register_job(Arc::clone(&job))?;
 
@@ -196,7 +344,13 @@ impl ServerProcess {
             .current_dir(&server_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .envs(&config.spec.env)
+            .kill_on_drop(true);
+        if let Some(tmp) = &config.spec.temp_dir {
+            let tmp = absolutize_path(tmp);
+            cmd.env("TMP", &tmp).env("TEMP", &tmp).env("TMPDIR", &tmp);
+        }
 
         #[cfg(windows)]
         {
@@ -217,7 +371,7 @@ impl ServerProcess {
             return Err(err);
         }
 
-        if let Err(err) = configure_tokio_child(&child, config.cpu_cores, config.priority) {
+        if let Err(err) = configure_tokio_child(&child, config.cpus.as_ref(), config.priority) {
             let _ = job.terminate_all();
             return Err(err);
         }
@@ -226,136 +380,106 @@ impl ServerProcess {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let logs = Arc::new(Mutex::new(LogBuffer::new(config.spec.test_rule.as_ref())));
+        let (ready_tx, ready_rx) = oneshot::channel();
         let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
-
+        let (end_tx, end_line) = watch::channel(None);
+        let end_tx = Arc::new(end_tx);
+        let reader = || LineReader {
+            run_id: config.run_id,
+            ready: ready_regex.clone(),
+            ready_tx: Arc::clone(&ready_tx),
+            end_tx: Arc::clone(&end_tx),
+            logs: Arc::clone(&logs),
+            events: events.clone(),
+            hooks: config.hooks.clone(),
+        };
         let mut tail_tasks = Vec::new();
-
         if let Some(out) = stdout {
-            let logs_ref = Arc::clone(&logs);
-            let events_ref = events.clone();
-            let regex_ref = ready_regex.clone();
-            let ready_ref = Arc::clone(&ready_tx);
-            let run_id = config.run_id;
-            tail_tasks.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if regex_ref.is_match(&line) {
-                        if let Ok(mut guard) = ready_ref.lock() {
-                            if let Some(tx) = guard.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                    if let Ok(mut buf) = logs_ref.lock() {
-                        buf.push(line.clone());
-                    }
-                    if let Some(tx) = &events_ref {
-                        let _ = tx.send(RunEvent::LogLine {
-                            run_id,
-                            source: "server".to_string(),
-                            line,
-                            timestamp: Utc::now(),
-                        });
-                    }
+            tail_tasks.push(tokio::spawn(reader().run(out)));
+        }
+        if let Some(err) = stderr {
+            tail_tasks.push(tokio::spawn(reader().run(err)));
+        }
+        // only the readers may keep the channel open: it closes when the output does
+        drop(ready_tx);
+
+        let pid = child.id();
+        let kill = Arc::new(Notify::new());
+        let (exit_tx, exit) = watch::channel(None);
+        let kill_wait = Arc::clone(&kill);
+        tokio::spawn(async move {
+            let status = tokio::select! {
+                status = child.wait() => status,
+                () = kill_wait.notified() => {
+                    let _ = child.start_kill();
+                    child.wait().await
                 }
-            }));
+            };
+            let _ = exit_tx.send(Some(ServerExit { code: status.ok().and_then(|s| s.code()) }));
+        });
+
+        let mut proc = Self { port, pid, job, kill, exit, end_line, stdin, logs, tail_tasks };
+
+        let startup = Duration::from_secs(config.startup_timeout_secs.max(1));
+        let failure = tokio::select! {
+            res = ready_rx => match res {
+                Ok(Ok(())) => None,
+                Ok(Err(line)) => Some(DemingError::Process(format!("server cannot start its job: {line}"))),
+                Err(_) => Some(DemingError::Process(format!(
+                    "server output closed before ready_pattern matched{}", proc.exit_note().await
+                ))),
+            },
+            exit = proc.exited() => Some(DemingError::Process(format!(
+                "server exited prematurely before becoming ready (exit code: {:?})", exit.code
+            ))),
+            () = abort.cancelled() => Some(DemingError::Process("server startup aborted".to_string())),
+            () = tokio::time::sleep(startup) => Some(DemingError::Timeout {
+                operation: "server startup".to_string(),
+                seconds: config.startup_timeout_secs,
+            }),
+        };
+        if let Some(err) = failure {
+            let _ = proc.kill().await;
+            return Err(err);
         }
 
-        if let Some(err_stream) = stderr {
-            let logs_ref = Arc::clone(&logs);
-            let events_ref = events.clone();
-            let regex_ref = ready_regex;
-            let ready_ref = Arc::clone(&ready_tx);
-            let run_id = config.run_id;
-            tail_tasks.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if regex_ref.is_match(&line) {
-                        if let Ok(mut guard) = ready_ref.lock() {
-                            if let Some(tx) = guard.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                    if let Ok(mut buf) = logs_ref.lock() {
-                        buf.push(line.clone());
-                    }
-                    if let Some(tx) = &events_ref {
-                        let _ = tx.send(RunEvent::LogLine {
-                            run_id,
-                            source: "server".to_string(),
-                            line,
-                            timestamp: Utc::now(),
-                        });
-                    }
-                }
-            }));
+        if let Some(tx) = &events {
+            let _ = tx.send(RunEvent::ServerReady {
+                run_id: config.run_id,
+                port,
+                timestamp: Utc::now(),
+            });
         }
-
-        let timeout_dur = Duration::from_secs(config.startup_timeout_secs.max(1));
-        let sleep = tokio::time::sleep(timeout_dur);
-        tokio::pin!(sleep);
-        tokio::pin!(ready_rx);
-
-        tokio::select! {
-            res = &mut ready_rx => {
-                match res {
-                    Ok(()) => {
-                        if let Some(tx) = &events {
-                            let _ = tx.send(RunEvent::ServerReady {
-                                run_id: config.run_id,
-                                port,
-                                timestamp: Utc::now(),
-                            });
-                        }
-                        let mut proc = Self {
-                            port,
-                            job,
-                            child,
-                            stdin,
-                            logs,
-                            tail_tasks,
-                        };
-                        for cmd_line in &config.spec.on_ready_commands {
-                            let trimmed = cmd_line.trim().trim_start_matches('/');
-                            if !trimmed.is_empty() {
-                                let _ = proc.send_command(trimmed).await;
-                            }
-                        }
-                        Ok(proc)
-                    }
-                    Err(_) => {
-                        let _ = job.terminate_all();
-                        let _ = child.wait().await;
-                        Err(DemingError::Process(
-                            "server output closed before ready_pattern matched".to_string(),
-                        ))
-                    }
-                }
-            }
-            status = child.wait() => {
-                let _ = job.terminate_all();
-                let code = status.ok().and_then(|s| s.code());
-                Err(DemingError::Process(format!(
-                    "server exited prematurely before becoming ready (exit code: {code:?})"
-                )))
-            }
-            _ = abort.cancelled() => {
-                let _ = job.terminate_all();
-                let _ = child.wait().await;
-                Err(DemingError::Process("server startup aborted".to_string()))
-            }
-            _ = &mut sleep => {
-                let _ = job.terminate_all();
-                let _ = child.wait().await;
-                Err(DemingError::Timeout {
-                    operation: "server startup".to_string(),
-                    seconds: config.startup_timeout_secs,
-                })
+        for cmd_line in &config.spec.on_ready_commands {
+            let trimmed = cmd_line.trim().trim_start_matches('/');
+            if !trimmed.is_empty() {
+                let _ = proc.send_command(trimmed).await;
             }
         }
+        Ok(proc)
+    }
+
+    async fn exit_note(&self) -> String {
+        match tokio::time::timeout(Duration::from_secs(2), self.exited()).await {
+            Ok(e) => format!(" (exit code: {:?})", e.code),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Completes when the server process has ended, for whatever reason.
+    pub fn exited(&self) -> impl std::future::Future<Output = ServerExit> + Send + 'static {
+        wait_some(self.exit.clone())
+    }
+
+    /// Completes with the first line that [`ServerHooks::is_end_line`] accepted.
+    pub fn end_line(&self) -> impl std::future::Future<Output = String> + Send + 'static {
+        wait_some(self.end_line.clone())
+    }
+
+    /// Whether the end line has been seen.
+    pub fn has_end_line(&self) -> bool {
+        self.end_line.borrow().is_some()
     }
 
     /// TCP port bound for this server.
@@ -365,12 +489,17 @@ impl ServerProcess {
 
     /// OS process ID of the server process, if still running.
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        if self.exit.borrow().is_some() { None } else { self.pid }
     }
 
-    /// Snapshot of captured stdout/stderr lines so far.
+    /// The newest stdout/stderr lines, preceded by older lines the completion rule could match.
     pub fn logs(&self) -> Vec<String> {
-        self.logs.lock().map(|g| g.clone()).unwrap_or_default()
+        self.logs.lock().map(|g| g.snapshot()).unwrap_or_default()
+    }
+
+    /// Log lines no longer in memory (they are in the log file), and how many of those the rule could match.
+    pub fn dropped_log_lines(&self) -> (u64, u64) {
+        self.logs.lock().map(|g| g.dropped()).unwrap_or_default()
     }
 
     /// Reference to the underlying [`JobHandle`].
@@ -402,33 +531,34 @@ impl ServerProcess {
         }
         self.stdin.take();
 
-        let code = match tokio::time::timeout(graceful_timeout, self.child.wait()).await {
-            Ok(Ok(status)) => status.code(),
-            Ok(Err(e)) => {
-                let _ = self.job.terminate_all();
-                return Err(DemingError::Io(e));
-            }
-            Err(_) => {
-                let _ = self.job.terminate_all();
-                let status = self.child.wait().await?;
-                status.code()
-            }
-        };
-
-        for task in self.tail_tasks.drain(..) {
-            let _ = task.await;
+        if tokio::time::timeout(graceful_timeout, self.exited()).await.is_err() {
+            self.terminate();
         }
-        Ok(code)
+        Ok(self.finish().await)
+    }
+
+    fn terminate(&self) {
+        let _ = self.job.terminate_all();
+        self.kill.notify_one();
+    }
+
+    /// Waits for the process and its output to end.
+    async fn finish(&mut self) -> Option<i32> {
+        let code = self.exited().await.code;
+        for mut task in self.tail_tasks.drain(..) {
+            // a grandchild may hold the pipe open: do not wait for it forever
+            if tokio::time::timeout(Duration::from_secs(10), &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+        code
     }
 
     /// Immediately terminates the server process tree via its Job Object.
     pub async fn kill(&mut self) -> Result<()> {
         self.stdin.take();
-        self.job.terminate_all()?;
-        let _ = self.child.wait().await;
-        for task in self.tail_tasks.drain(..) {
-            let _ = task.await;
-        }
+        self.terminate();
+        self.finish().await;
         Ok(())
     }
 }
@@ -451,20 +581,14 @@ mod tests {
                 mc_version: "1.20.1".to_string(),
                 loader: ModLoader::Fabric,
                 loader_version: None,
-                mods: vec![],
-                online_mode: false,
-                port: None,
-                server_properties: BTreeMap::new(),
-                ready_pattern: "Done".to_string(),
-                auto_connect_clients: true,
                 ram_mb: Some(1024),
-                on_ready_commands: vec![],
-                test_rule: None,
+                ..ServerSpec::default()
             },
             ram_mb: 1024,
-            cpu_cores: None,
+            cpus: None,
             priority: ProcessPriority::Normal,
             startup_timeout_secs: 30,
+            hooks: ServerHooks::default(),
         };
 
         let jar_args = cfg_jar.build_args();

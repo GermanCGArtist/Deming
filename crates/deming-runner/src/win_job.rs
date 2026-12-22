@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use deming_core::DemingError;
 use deming_core::{ProcessPriority, Result};
 
+use crate::cpu::CpuSet;
+
 /// RAII wrapper around an OS process containment group (Windows Job Object).
 ///
 /// Configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows so all assigned
@@ -224,12 +226,12 @@ impl Drop for JobHandle {
     }
 }
 
-/// Applies CPU core affinity (up to `cpu_cores` logical processors) and OS scheduling priority
+/// Applies CPU core affinity (the logical processors in `cpus`) and OS scheduling priority
 /// to the given Windows process handle.
 #[cfg(windows)]
 pub fn set_cpu_affinity_and_priority(
     process_handle: std::os::windows::io::RawHandle,
-    cpu_cores: Option<usize>,
+    cpus: Option<&CpuSet>,
     priority: ProcessPriority,
 ) -> Result<()> {
     use windows_sys::Win32::Foundation::HANDLE;
@@ -262,28 +264,23 @@ pub fn set_cpu_affinity_and_priority(
         )));
     }
 
-    if let Some(cores) = cpu_cores {
-        if cores > 0 {
-            let mut proc_mask: usize = 0;
-            let mut sys_mask: usize = 0;
-            let got = unsafe { GetProcessAffinityMask(handle, &raw mut proc_mask, &raw mut sys_mask) };
-            if got == 0 {
-                return Err(DemingError::Process(format!(
-                    "GetProcessAffinityMask failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-
-            let target_mask = select_affinity_mask(sys_mask, cores);
-            if target_mask != 0 {
-                let set_ok = unsafe { SetProcessAffinityMask(handle, target_mask) };
-                if set_ok == 0 {
-                    return Err(DemingError::Process(format!(
-                        "SetProcessAffinityMask({target_mask:#x}) failed: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-            }
+    if let Some(cpus) = cpus {
+        let mut proc_mask: usize = 0;
+        let mut sys_mask: usize = 0;
+        let got = unsafe { GetProcessAffinityMask(handle, &raw mut proc_mask, &raw mut sys_mask) };
+        if got == 0 {
+            return Err(DemingError::Process(format!(
+                "GetProcessAffinityMask failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // CPUs this process may not use at all: run unpinned rather than fail
+        let target_mask = cpus.mask() & sys_mask;
+        if target_mask != 0 && unsafe { SetProcessAffinityMask(handle, target_mask) } == 0 {
+            return Err(DemingError::Process(format!(
+                "SetProcessAffinityMask({target_mask:#x}) failed: {}",
+                std::io::Error::last_os_error()
+            )));
         }
     }
 
@@ -294,7 +291,7 @@ pub fn set_cpu_affinity_and_priority(
 #[cfg(not(windows))]
 pub fn set_cpu_affinity_and_priority(
     _process_handle: usize,
-    _cpu_cores: Option<usize>,
+    _cpus: Option<&CpuSet>,
     _priority: ProcessPriority,
 ) -> Result<()> {
     Ok(())
@@ -303,15 +300,15 @@ pub fn set_cpu_affinity_and_priority(
 /// Applies CPU core affinity and OS scheduling priority to a `tokio::process::Child`.
 pub fn configure_tokio_child(
     child: &tokio::process::Child,
-    cpu_cores: Option<usize>,
+    cpus: Option<&CpuSet>,
     priority: ProcessPriority,
 ) -> Result<()> {
     #[cfg(windows)]
     {
         if let Some(handle) = child.raw_handle() {
-            set_cpu_affinity_and_priority(handle, cpu_cores, priority)
+            set_cpu_affinity_and_priority(handle, cpus, priority)
         } else if let Some(pid) = child.id() {
-            configure_pid(pid, cpu_cores, priority)
+            configure_pid(pid, cpus, priority)
         } else {
             Ok(())
         }
@@ -319,7 +316,7 @@ pub fn configure_tokio_child(
 
     #[cfg(not(windows))]
     {
-        let _ = (child, cpu_cores, priority);
+        let _ = (child, cpus, priority);
         Ok(())
     }
 }
@@ -327,7 +324,7 @@ pub fn configure_tokio_child(
 /// Applies CPU core affinity and OS scheduling priority to an existing PID.
 pub fn configure_pid(
     pid: u32,
-    cpu_cores: Option<usize>,
+    cpus: Option<&CpuSet>,
     priority: ProcessPriority,
 ) -> Result<()> {
     #[cfg(windows)]
@@ -348,7 +345,7 @@ pub fn configure_pid(
         }
         let res = set_cpu_affinity_and_priority(
             handle as std::os::windows::io::RawHandle,
-            cpu_cores,
+            cpus,
             priority,
         );
         unsafe {
@@ -359,39 +356,7 @@ pub fn configure_pid(
 
     #[cfg(not(windows))]
     {
-        let _ = (pid, cpu_cores, priority);
+        let _ = (pid, cpus, priority);
         Ok(())
-    }
-}
-
-/// Selects up to `max_cores` lowest-index set bits from `available_mask`.
-#[cfg(any(windows, test))]
-pub(crate) fn select_affinity_mask(available_mask: usize, max_cores: usize) -> usize {
-    if max_cores == 0 || available_mask == 0 {
-        return 0;
-    }
-    let mut selected = 0usize;
-    let mut remaining = available_mask;
-    let mut count = 0usize;
-    while remaining != 0 && count < max_cores {
-        let lowest_bit = remaining.isolate_lowest_one();
-        selected |= lowest_bit;
-        remaining &= !lowest_bit;
-        count += 1;
-    }
-    selected
-}
-
-#[cfg(test)]
-mod tests {
-    use super::select_affinity_mask;
-
-    #[test]
-    fn affinity_mask_selects_lowest_available_bits() {
-        assert_eq!(select_affinity_mask(0b1111, 2), 0b0011);
-        assert_eq!(select_affinity_mask(0b1010_1000, 2), 0b0010_1000);
-        assert_eq!(select_affinity_mask(0b0101, 8), 0b0101);
-        assert_eq!(select_affinity_mask(0b1111, 0), 0);
-        assert_eq!(select_affinity_mask(0, 2), 0);
     }
 }

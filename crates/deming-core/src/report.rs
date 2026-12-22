@@ -44,6 +44,9 @@ pub struct EngineGroupReport {
     pub workers: Vec<BotWorkerReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// How often the process was started again.
+    #[serde(default)]
+    pub restarts: u32,
 }
 
 /// Parsed `FLEET_BENCH_RESULT` outcome emitted by the Manhattan Fleet benchmark bridge.
@@ -54,20 +57,82 @@ pub struct FleetBenchReport {
     pub detail: String,
 }
 
-/// Parsed `SUITE_RESULT` entry emitted by the Manhattan suite server bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Parsed suite case result. Values the bridge did not report are `None`, never `0` or `-1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SuiteCaseReport {
     pub id: String,
     pub family: String,
     pub passed: bool,
-    pub script_pass: bool,
-    pub checks: String,
-    pub elapsed_ms: i64,
-    pub blocks_moved: i64,
-    pub stuck_count: i64,
-    pub interrupts_handled: i64,
-    pub deaths: i64,
+    #[serde(default)]
+    pub script_pass: Option<bool>,
+    #[serde(default)]
+    pub checks: Option<String>,
+    #[serde(default, deserialize_with = "non_negative")]
+    pub elapsed_ms: Option<i64>,
+    #[serde(default, deserialize_with = "non_negative")]
+    pub blocks_moved: Option<i64>,
+    #[serde(default, deserialize_with = "non_negative")]
+    pub stuck_count: Option<i64>,
+    #[serde(default, deserialize_with = "non_negative")]
+    pub interrupts_handled: Option<i64>,
+    #[serde(default, deserialize_with = "non_negative")]
+    pub deaths: Option<i64>,
     pub reason: String,
+    /// The harness could not judge the case (bot offline, setup failed, never reached): not a Manhattan failure.
+    #[serde(default)]
+    pub infra: bool,
+}
+
+/// Older bridges and archives write `-1` for "not measured".
+fn non_negative<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.filter(|v| *v >= 0))
+}
+
+/// Whether a failed case's reason says that the harness, not Manhattan, failed.
+///
+/// Same rule as Manhattan's `report.py` (`is_infra`), plus cases without any result.
+pub fn is_infra_reason(reason: &str) -> bool {
+    ["setup failed", "no game log", "never reached", "missing from server log"]
+        .iter()
+        .any(|m| reason.contains(m))
+}
+
+/// One `REAL_TASK` line: the end check of one task of a real Fleet job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RealTaskReport {
+    pub task: String,
+    pub passed: bool,
+    /// Every `key=value` of the line, as text.
+    pub fields: BTreeMap<String, String>,
+}
+
+/// Outcome of one real Fleet job (`REAL_RESULT`, with its `REAL_TASK` lines).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RealJobReport {
+    pub passed: bool,
+    /// Why the job ended (`end=`), e.g. `COMPLETED` or `timeout`.
+    #[serde(default)]
+    pub end: Option<String>,
+    #[serde(default)]
+    pub seconds: Option<i64>,
+    #[serde(default)]
+    pub deaths: Option<i64>,
+    /// Every `key=value` of the line, as text.
+    pub fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tasks: Vec<RealTaskReport>,
+}
+
+/// Who is to blame for a run that did not pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// Server crash, provisioning, disk, bots offline: says nothing about Manhattan.
+    Infrastructure,
+    /// Manhattan had its chance and failed.
+    Manhattan,
+    /// The run hit its time limit.
+    Timeout,
 }
 
 /// Per-family pass/fail rollup for a Manhattan suite batch.
@@ -89,6 +154,9 @@ pub struct SuiteBatchReport {
     pub pass_rate_bps: u32,
     pub cases: Vec<SuiteCaseReport>,
     pub families: Vec<SuiteFamilySummary>,
+    /// Cases the bridge counted as done but whose result was not found.
+    #[serde(default)]
+    pub unknown: usize,
 }
 
 impl SuiteBatchReport {
@@ -128,6 +196,7 @@ impl SuiteBatchReport {
             pass_rate_bps,
             cases,
             families,
+            unknown: 0,
         }
     }
 }
@@ -144,14 +213,30 @@ pub struct ManhattanRunReport {
     pub bench_results: Vec<FleetBenchReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suite: Option<SuiteBatchReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub real_jobs: Vec<RealJobReport>,
+    /// Set when the run did not pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
+    /// What went wrong, for a run that did not pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 impl ManhattanRunReport {
     /// Builds a [`ManhattanRunReport`] if any engine groups, Fleet benchmarks, or suite results exist.
     pub fn from_parts(engines: Vec<EngineGroupReport>, server_logs: &[String]) -> Option<Self> {
-        let bench_results = parse_fleet_bench_results(server_logs);
-        let suite = parse_suite_results(server_logs);
-        if engines.is_empty() && bench_results.is_empty() && suite.is_none() {
+        let mut acc = ServerOutputAccumulator::default();
+        for line in server_logs {
+            acc.push_line(line);
+        }
+        Self::from_output(engines, acc.finish(None))
+    }
+
+    /// Like [`Self::from_parts`], from server output that was parsed while it streamed.
+    pub fn from_output(engines: Vec<EngineGroupReport>, server: ServerOutput) -> Option<Self> {
+        let ServerOutput { bench_results, suite, real_jobs } = server;
+        if engines.is_empty() && bench_results.is_empty() && suite.is_none() && real_jobs.is_empty() {
             return None;
         }
         let total_workers: usize = engines.iter().map(|e| e.workers.len()).sum();
@@ -173,6 +258,9 @@ impl ManhattanRunReport {
             total_chunks_completed,
             bench_results,
             suite,
+            real_jobs,
+            failure_kind: None,
+            failure_reason: None,
         })
     }
 
@@ -278,6 +366,14 @@ impl ManhattanRunReport {
                     );
                 }
             }
+            let infra = suite.cases.iter().filter(|c| c.infra).count();
+            if infra + suite.unknown > 0 {
+                let _ = writeln!(
+                    out,
+                    "- **Not judged:** {infra} infrastructure failure(s), {} without a result",
+                    suite.unknown
+                );
+            }
             let failed_cases: Vec<&SuiteCaseReport> =
                 suite.cases.iter().filter(|c| !c.passed).collect();
             if !failed_cases.is_empty() {
@@ -292,10 +388,30 @@ impl ManhattanRunReport {
                         "| {} | {} | {} | {} |",
                         escape_md_cell(&c.id),
                         escape_md_cell(&c.family),
-                        escape_md_cell(&c.checks),
+                        escape_md_cell(c.checks.as_deref().unwrap_or("-")),
                         escape_md_cell(&c.reason)
                     );
                 }
+            }
+        }
+
+        if !self.real_jobs.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "## Real Jobs");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "| Pass | End | Seconds | Deaths | Tasks passed |");
+            let _ = writeln!(out, "| :---: | --- | ---: | ---: | ---: |");
+            for j in &self.real_jobs {
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {}/{} |",
+                    if j.passed { "yes" } else { "no" },
+                    escape_md_cell(j.end.as_deref().unwrap_or("-")),
+                    j.seconds.map_or("-".to_string(), |v| v.to_string()),
+                    j.deaths.map_or("-".to_string(), |v| v.to_string()),
+                    j.tasks.iter().filter(|t| t.passed).count(),
+                    j.tasks.len()
+                );
             }
         }
 
@@ -354,6 +470,22 @@ impl ManhattanRunReport {
                 suite.total,
                 suite.pass_rate_pct(),
                 suite.failed
+            );
+        }
+        for j in &self.real_jobs {
+            let _ = writeln!(
+                out,
+                "  Real job: {} (end={}, {} s)",
+                if j.passed { "PASS" } else { "FAIL" },
+                j.end.as_deref().unwrap_or("-"),
+                j.seconds.map_or("?".to_string(), |v| v.to_string())
+            );
+        }
+        if let Some(kind) = self.failure_kind {
+            let _ = writeln!(
+                out,
+                "  Failure: {kind:?} ({})",
+                self.failure_reason.as_deref().unwrap_or("no reason given")
             );
         }
         out
@@ -430,6 +562,11 @@ impl EngineOutputAccumulator {
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
             return;
         };
+        self.push_event(&event);
+    }
+
+    /// Consumes one already parsed event.
+    pub fn push_event(&mut self, event: &Value) {
         let Some(event_name) = event.get("event").and_then(Value::as_str) else {
             return;
         };
@@ -565,6 +702,7 @@ impl EngineOutputAccumulator {
             duration_ms,
             workers: self.workers,
             reason: self.verification_error.clone(),
+            restarts: 0,
         };
 
         match self.verification_error {
@@ -628,108 +766,204 @@ pub fn parse_fleet_bench_results(server_logs: &[String]) -> Vec<FleetBenchReport
 
 /// Parses `SUITE_RESULT` (and fallback `SUITE_BATCH_DONE`) lines from dedicated server logs.
 pub fn parse_suite_results(server_logs: &[String]) -> Option<SuiteBatchReport> {
-    let mut cases = Vec::new();
-    let mut seen_ids = HashSet::new();
-    let mut batch_totals: Option<(usize, usize, usize)> = None;
-
+    let mut acc = ServerOutputAccumulator::default();
     for line in server_logs {
-        if let Some(idx) = line.find("SUITE_RESULT ") {
-            if let Some(case) = parse_suite_result_line(&line[idx..]) {
-                if seen_ids.insert(case.id.clone()) {
-                    cases.push(case);
-                }
-            }
-        } else if let Some(idx) = line.find("SUITE_BATCH_DONE ") {
-            batch_totals = parse_suite_batch_done(&line[idx..]);
+        acc.push_line(line);
+    }
+    acc.finish(None).suite
+}
+
+/// Parses a bridge's `suite-results.jsonl`. Returns the cases and the number of unreadable lines.
+pub fn parse_suite_results_jsonl(text: &str) -> (Vec<SuiteCaseReport>, usize) {
+    let mut cases = Vec::new();
+    let mut bad = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let parsed = serde_json::from_str::<Value>(line).ok().and_then(|v| {
+            let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+            let num = |k: &str| v.get(k).and_then(Value::as_i64).filter(|n| *n >= 0);
+            let id = str_of("id")?;
+            let passed = v.get("pass").and_then(Value::as_bool)?;
+            let reason = str_of("reason").unwrap_or_default();
+            Some(SuiteCaseReport {
+                family: str_of("family").unwrap_or_else(|| family_of(&id)),
+                script_pass: v.get("script_pass").and_then(Value::as_bool),
+                checks: str_of("checks"),
+                elapsed_ms: num("elapsed_ms"),
+                blocks_moved: num("blocks_moved"),
+                stuck_count: num("stuck_count"),
+                interrupts_handled: num("interrupts_handled"),
+                deaths: num("deaths"),
+                infra: !passed && is_infra_reason(&reason),
+                id,
+                passed,
+                reason,
+            })
+        });
+        match parsed {
+            Some(c) => cases.push(c),
+            None => bad += 1,
         }
     }
+    (cases, bad)
+}
 
-    if !cases.is_empty() {
-        return Some(SuiteBatchReport::from_cases(cases));
-    }
+/// `family/hash` ids carry their family.
+fn family_of(id: &str) -> String {
+    id.split_once('/').map_or("unknown", |(f, _)| f).to_string()
+}
 
-    batch_totals.map(|(total, passed, failed)| SuiteBatchReport {
-        total,
-        passed,
-        failed,
-        pass_rate_bps: compute_pass_rate_bps(passed, total),
-        cases: Vec::new(),
-        families: Vec::new(),
-    })
+/// `key=value` tokens of a bridge line; other tokens are skipped.
+fn key_values(text: &str) -> BTreeMap<String, String> {
+    text.split_whitespace()
+        .filter_map(|t| t.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn number(map: &BTreeMap<String, String>, key: &str) -> Option<i64> {
+    map.get(key)?.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
 fn parse_suite_result_line(slice: &str) -> Option<SuiteCaseReport> {
     let rest = slice.strip_prefix("SUITE_RESULT ")?;
+    // the reason is free text and may hold key=value pairs of its own
     let (head, reason) = match rest.find("reason=") {
         Some(idx) => (&rest[..idx], rest[idx + "reason=".len()..].trim().to_string()),
         None => (rest, String::new()),
     };
-
-    let mut id = None;
-    let mut family = None;
-    let mut passed = None;
-    let mut script_pass = None;
-    let mut checks = None;
-    let mut elapsed_ms = None;
-    let mut blocks_moved = None;
-    let mut stuck_count = None;
-    let mut interrupts_handled = None;
-    let mut deaths = None;
-
-    for tok in head.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("id=") {
-            id = Some(v.to_string());
-        } else if let Some(v) = tok.strip_prefix("family=") {
-            family = Some(v.to_string());
-        } else if let Some(v) = tok.strip_prefix("pass=") {
-            passed = Some(v == "true");
-        } else if let Some(v) = tok.strip_prefix("script_pass=") {
-            script_pass = Some(v == "true");
-        } else if let Some(v) = tok.strip_prefix("checks=") {
-            checks = Some(v.to_string());
-        } else if let Some(v) = tok.strip_prefix("elapsed_ms=") {
-            elapsed_ms = v.parse::<i64>().ok();
-        } else if let Some(v) = tok.strip_prefix("blocks_moved=") {
-            blocks_moved = v.parse::<i64>().ok();
-        } else if let Some(v) = tok.strip_prefix("stuck_count=") {
-            stuck_count = v.parse::<i64>().ok();
-        } else if let Some(v) = tok.strip_prefix("interrupts_handled=") {
-            interrupts_handled = v.parse::<i64>().ok();
-        } else if let Some(v) = tok.strip_prefix("deaths=") {
-            deaths = v.parse::<i64>().ok();
-        }
-    }
-
+    let kv = key_values(head);
+    let id = kv.get("id")?.clone();
+    let passed = kv.get("pass")? == "true";
     Some(SuiteCaseReport {
-        id: id?,
-        family: family?,
-        passed: passed?,
-        script_pass: script_pass.unwrap_or(false),
-        checks: checks.unwrap_or_else(|| "0/0".to_string()),
-        elapsed_ms: elapsed_ms.unwrap_or(-1),
-        blocks_moved: blocks_moved.unwrap_or(0),
-        stuck_count: stuck_count.unwrap_or(0),
-        interrupts_handled: interrupts_handled.unwrap_or(0),
-        deaths: deaths.unwrap_or(0),
+        family: kv.get("family").cloned().unwrap_or_else(|| family_of(&id)),
+        script_pass: kv.get("script_pass").map(|v| v == "true"),
+        checks: kv.get("checks").cloned(),
+        elapsed_ms: number(&kv, "elapsed_ms"),
+        blocks_moved: number(&kv, "blocks_moved"),
+        stuck_count: number(&kv, "stuck_count"),
+        interrupts_handled: number(&kv, "interrupts_handled"),
+        deaths: number(&kv, "deaths"),
+        infra: !passed && is_infra_reason(&reason),
+        id,
+        passed,
         reason,
     })
 }
 
-fn parse_suite_batch_done(slice: &str) -> Option<(usize, usize, usize)> {
-    let rest = slice.strip_prefix("SUITE_BATCH_DONE ")?;
-    let mut total = None;
-    let mut passed = None;
-    let mut failed = None;
-    for tok in rest.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("total=") {
-            total = v.parse::<usize>().ok();
-        } else if let Some(v) = tok.strip_prefix("passed=") {
-            passed = v.parse::<usize>().ok();
-        } else if let Some(v) = tok.strip_prefix("failed=") {
-            failed = v.parse::<usize>().ok();
+/// One `REAL_PROGRESS` line: every numeric `key=value` in it.
+pub fn parse_real_progress(line: &str) -> Option<BTreeMap<String, f64>> {
+    let rest = &line[line.find("REAL_PROGRESS ")? + "REAL_PROGRESS ".len()..];
+    Some(
+        key_values(rest)
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v.parse::<f64>().ok().filter(|n| n.is_finite())?)))
+            .collect(),
+    )
+}
+
+/// The line that says the server's work is over (`SUITE_BATCH_DONE` or `REAL_RESULT`).
+pub fn is_server_end_line(line: &str) -> bool {
+    line.contains("SUITE_BATCH_DONE ") || line.contains("REAL_RESULT ")
+}
+
+/// Everything the bridges reported on the server's log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerOutput {
+    pub bench_results: Vec<FleetBenchReport>,
+    pub suite: Option<SuiteBatchReport>,
+    pub real_jobs: Vec<RealJobReport>,
+}
+
+/// Streaming parser of the bridges' result lines, in O(results) memory. Both the logger's and the
+/// console's copy of a line may arrive; each result counts once.
+#[derive(Debug, Clone, Default)]
+pub struct ServerOutputAccumulator {
+    bench: Vec<FleetBenchReport>,
+    cases: Vec<SuiteCaseReport>,
+    seen: HashSet<String>,
+    batch_done: Option<BTreeMap<String, String>>,
+    tasks: Vec<RealTaskReport>,
+    jobs: Vec<RealJobReport>,
+}
+
+impl ServerOutputAccumulator {
+    /// Consumes one server log line.
+    pub fn push_line(&mut self, line: &str) {
+        if let Some(idx) = line.find("SUITE_RESULT ") {
+            if let Some(case) = parse_suite_result_line(&line[idx..]) {
+                if self.seen.insert(case.id.clone()) {
+                    self.cases.push(case);
+                }
+            }
+        } else if let Some(idx) = line.find("SUITE_BATCH_DONE ") {
+            self.batch_done = Some(key_values(&line[idx..]));
+        } else if let Some(idx) = line.find("REAL_TASK ") {
+            let fields = key_values(&line[idx..]);
+            if let Some(task) = fields.get("task").cloned() {
+                let passed = fields.get("pass").is_some_and(|v| v == "true");
+                let report = RealTaskReport { task, passed, fields };
+                if !self.tasks.contains(&report) {
+                    self.tasks.push(report);
+                }
+            }
+        } else if let Some(idx) = line.find("REAL_RESULT ") {
+            let fields = key_values(&line[idx..]);
+            let Some(pass) = fields.get("pass") else { return };
+            if self.jobs.iter().any(|j| j.fields == fields) {
+                return;
+            }
+            self.jobs.push(RealJobReport {
+                passed: pass == "true",
+                end: fields.get("end").cloned(),
+                seconds: number(&fields, "seconds"),
+                deaths: number(&fields, "deaths"),
+                tasks: std::mem::take(&mut self.tasks),
+                fields,
+            });
+        } else if line.contains("FLEET_BENCH_RESULT ") {
+            self.bench.extend(parse_fleet_bench_results(std::slice::from_ref(&line.to_string())));
         }
     }
-    Some((total?, passed?, failed?))
+
+    /// Ends the parse. `results_file` is the text of the bridge's `suite-results.jsonl`, if it wrote one: its
+    /// entries win over the log lines, which only fill in cases the file lacks.
+    pub fn finish(self, results_file: Option<&str>) -> ServerOutput {
+        let mut cases = Vec::new();
+        let mut seen = HashSet::new();
+        let from_file = results_file.map(|t| parse_suite_results_jsonl(t).0).unwrap_or_default();
+        for case in from_file.into_iter().chain(self.cases) {
+            if seen.insert(case.id.clone()) {
+                cases.push(case);
+            }
+        }
+        let count = |key: &str| {
+            self.batch_done
+                .as_ref()
+                .and_then(|m| number(m, key))
+                .map(|n| n as usize)
+        };
+        let total = count("total").or_else(|| count("cases"));
+        let suite = if !cases.is_empty() {
+            let mut s = SuiteBatchReport::from_cases(cases);
+            s.unknown = total.unwrap_or(0).saturating_sub(s.total);
+            Some(s)
+        } else {
+            total.map(|total| {
+                let passed = count("passed").unwrap_or(0);
+                let failed = count("failed").unwrap_or(0);
+                SuiteBatchReport {
+                    total,
+                    passed,
+                    failed,
+                    pass_rate_bps: compute_pass_rate_bps(passed, total),
+                    cases: Vec::new(),
+                    families: Vec::new(),
+                    unknown: total.saturating_sub(passed + failed),
+                }
+            })
+        };
+        ServerOutput { bench_results: self.bench, suite, real_jobs: self.jobs }
+    }
 }
 
 fn compute_pass_rate_bps(passed: usize, total: usize) -> u32 {
@@ -759,6 +993,7 @@ mod tests {
             ram_mb: None,
             worker_timeout_secs: None,
             env: BTreeMap::new(),
+            ..EngineSpec::default()
         }
     }
 
@@ -834,5 +1069,78 @@ mod tests {
         let (g2, r2) = parse_engine_output(&spec, &dup, Some(0), None, None);
         assert!(r2.is_err());
         assert!(!g2.passed);
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// Excerpt of a slot-suite server's log (`SlotSuiteBridge`, 2026-12).
+    #[test]
+    fn fixture_slot_suite() {
+        let log = lines(include_str!("../fixtures/slot_suite.log.txt"));
+        let suite = parse_suite_results(&log).unwrap();
+        assert_eq!((suite.total, suite.passed, suite.failed, suite.unknown), (4, 2, 2, 1));
+        let by_id = |id: &str| suite.cases.iter().find(|c| c.id == id).unwrap();
+        let ok = by_id("terrain_clear/5e1b0aa4de");
+        assert_eq!((ok.family.as_str(), ok.elapsed_ms, ok.deaths), ("terrain_clear", Some(1984), Some(0)));
+        assert_eq!((ok.blocks_moved, ok.stuck_count, ok.interrupts_handled), (None, None, None));
+        // elapsed_ms=-1 is "never started", and a failed setup is the harness' fault
+        let setup = by_id("terrain_nav/34a25d8e82");
+        assert!(setup.infra && setup.elapsed_ms.is_none());
+        let slow = by_id("terrain_nav/881a5a5f38");
+        assert!(!slow.infra && !slow.passed);
+        assert!(slow.reason.starts_with("script timeout; reached target"));
+    }
+
+    #[test]
+    fn fixture_results_file_wins_over_the_log() {
+        let mut acc = ServerOutputAccumulator::default();
+        for l in lines(include_str!("../fixtures/slot_suite.log.txt")) {
+            acc.push_line(&l);
+        }
+        let file = include_str!("../fixtures/suite-results.jsonl");
+        let (cases, bad) = parse_suite_results_jsonl(file);
+        assert_eq!((cases.len(), bad), (2, 1));
+        let suite = acc.finish(Some(file)).suite.unwrap();
+        assert_eq!(suite.total, 4);
+        let c = suite.cases.iter().find(|c| c.id == "terrain_nav/23886733fe").unwrap();
+        assert_eq!(c.blocks_moved, Some(123));
+    }
+
+    /// The one-bot bridge (`SuiteServerBridge`) logs every line twice.
+    #[test]
+    fn fixture_manifest_suite() {
+        let log = lines(include_str!("../fixtures/manifest_suite.log.txt"));
+        let suite = parse_suite_results(&log).unwrap();
+        assert_eq!((suite.total, suite.passed, suite.unknown), (2, 2, 0));
+        assert_eq!(suite.cases[0].checks.as_deref(), Some("2/2"));
+        assert_eq!(suite.cases[0].blocks_moved, Some(4));
+    }
+
+    #[test]
+    fn fixture_real_job() {
+        let log = lines(include_str!("../fixtures/real_job.log.txt"));
+        let report = ManhattanRunReport::from_parts(Vec::new(), &log).unwrap();
+        assert_eq!(report.real_jobs.len(), 1);
+        let job = &report.real_jobs[0];
+        assert!(job.passed);
+        assert_eq!((job.seconds, job.deaths, job.end.as_deref()), (Some(1005), Some(0), Some("DONE")));
+        assert_eq!(job.tasks.len(), 1);
+        let progress: Vec<_> = log.iter().filter_map(|l| parse_real_progress(l)).collect();
+        assert_eq!(progress.len(), 2);
+        assert_eq!(progress[0]["solid_left"], 38283.0);
+        assert_eq!(progress[1]["mspt"], 12.5);
+        assert!(!progress[0].contains_key("mspt") && !progress[0].contains_key("status"));
+        assert_eq!(log.iter().filter(|l| is_server_end_line(l)).count(), 2);
+    }
+
+    #[test]
+    fn old_archives_with_minus_one_read_as_missing() {
+        let c: SuiteCaseReport = serde_json::from_str(
+            r#"{"id":"a/1","family":"a","passed":false,"script_pass":false,"checks":"0/0","elapsed_ms":-1,"blocks_moved":0,"stuck_count":0,"interrupts_handled":0,"deaths":0,"reason":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!((c.elapsed_ms, c.blocks_moved), (None, Some(0)));
     }
 }

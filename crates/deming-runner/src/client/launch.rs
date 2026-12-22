@@ -8,6 +8,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::scheduler::AbortHandle;
+use crate::log_buffer::LogBuffer;
 use crate::win_job::{configure_tokio_child, JobHandle};
 use crate::{absolutize_executable, absolutize_path};
 
@@ -103,7 +104,7 @@ pub async fn run_client(
         return Err(err);
     }
 
-    if let Err(err) = configure_tokio_child(&child, config.cpu_cores, config.priority) {
+    if let Err(err) = configure_tokio_child(&child, config.cpus.as_ref(), config.priority) {
         let _ = job.terminate_all();
         return Err(err);
     }
@@ -139,9 +140,9 @@ pub async fn run_client(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-    let combined_buf = Arc::new(Mutex::new(Vec::new()));
+    let stdout_buf = Arc::new(Mutex::new(LogBuffer::new(Some(&config.spec.test_rule))));
+    let stderr_buf = Arc::new(Mutex::new(LogBuffer::new(Some(&config.spec.test_rule))));
+    let combined_buf = Arc::new(Mutex::new(LogBuffer::new(Some(&config.spec.test_rule))));
 
     let (early_tracker, early_rx) = match rule_supports_early_completion(&config.spec.test_rule) {
         Some((success_res, failure_res)) => {
@@ -262,9 +263,9 @@ pub async fn run_client(
     }
 
     let finished_at = Utc::now();
-    let stdout_lines = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let stderr_lines = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let combined_logs = combined_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stdout_lines = stdout_buf.lock().map(|g| g.snapshot_with_note()).unwrap_or_default();
+    let stderr_lines = stderr_buf.lock().map(|g| g.snapshot_with_note()).unwrap_or_default();
+    let combined_logs = combined_buf.lock().map(|g| g.snapshot()).unwrap_or_default();
 
     Ok(ClientRunOutcome {
         instance_id: config.spec.id,

@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use crate::log_buffer::LogBuffer;
 use chrono::Utc;
 use deming_core::{InstanceState, RunEvent, TestCompletionRule};
 use regex::Regex;
@@ -90,8 +91,8 @@ impl EarlyMatchTracker {
 
 pub(super) fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     stream: R,
-    stream_buf: Arc<Mutex<Vec<String>>>,
-    combined_buf: Arc<Mutex<Vec<String>>>,
+    stream_buf: Arc<Mutex<LogBuffer>>,
+    combined_buf: Arc<Mutex<LogBuffer>>,
     events: Option<mpsc::UnboundedSender<RunEvent>>,
     run_id: Uuid,
     source: String,

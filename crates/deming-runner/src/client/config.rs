@@ -83,7 +83,7 @@ pub struct ClientLaunchConfig {
     /// Resolved RAM budget in MiB (`-Xmx{ram_mb}M`).
     pub ram_mb: u64,
     /// Resolved CPU core affinity limit.
-    pub cpu_cores: Option<usize>,
+    pub cpus: Option<crate::cpu::CpuSet>,
     /// OS scheduling priority.
     pub priority: ProcessPriority,
     /// Optional `(host, port)` to auto-connect to on startup.
@@ -112,7 +112,7 @@ impl fmt::Debug for ClientLaunchConfig {
             .field("asset_index", &self.asset_index)
             .field("access_token", &self.access_token.as_ref().map(|_| "<redacted>"))
             .field("ram_mb", &self.ram_mb)
-            .field("cpu_cores", &self.cpu_cores)
+            .field("cpus", &self.cpus)
             .field("priority", &self.priority)
             .field("connect_server", &self.connect_server)
             .field("timeout_secs", &self.timeout_secs)

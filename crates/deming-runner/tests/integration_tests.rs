@@ -19,6 +19,8 @@ use deming_runner::server::{pick_free_port, write_eula, write_server_properties}
 #[cfg(windows)]
 use deming_runner::server::{ServerLaunchConfig, ServerProcess};
 #[cfg(windows)]
+use deming_runner::cpu::CpuSet;
+use deming_runner::server::ServerHooks;
 use deming_runner::win_job::{set_cpu_affinity_and_priority, JobHandle};
 #[cfg(windows)]
 use tokio::sync::mpsc;
@@ -356,7 +358,7 @@ fn windows_job_object_spawn_and_terminate_all_kills_immediately() {
 
     job.assign_std_child(&child)
         .expect("assign child to JobHandle");
-    set_cpu_affinity_and_priority(child.as_raw_handle(), Some(1), ProcessPriority::BelowNormal)
+    set_cpu_affinity_and_priority(child.as_raw_handle(), Some(&CpuSet::new([0])), ProcessPriority::BelowNormal)
         .expect("set affinity and priority");
 
     // Give it a brief moment to ensure it's running and not already exited.
@@ -413,11 +415,13 @@ async fn server_lifecycle_ready_pattern_and_client_timeout_on_windows() {
             ram_mb: Some(1024),
             on_ready_commands: vec![],
             test_rule: None,
+            ..ServerSpec::default()
         },
         ram_mb: 1024,
-        cpu_cores: Some(1),
+        cpus: Some(CpuSet::new([0])),
         priority: ProcessPriority::BelowNormal,
         startup_timeout_secs: 5,
+        hooks: ServerHooks::default(),
     };
 
     let mut srv = ServerProcess::start(server_cfg, &abort, Some(tx.clone()))
@@ -481,7 +485,7 @@ async fn server_lifecycle_ready_pattern_and_client_timeout_on_windows() {
         asset_index: None,
         access_token: None,
         ram_mb: 1024,
-        cpu_cores: Some(1),
+        cpus: Some(CpuSet::new([0])),
         priority: ProcessPriority::BelowNormal,
         connect_server: None,
         timeout_secs: 1,
@@ -554,7 +558,7 @@ async fn client_on_pid_and_early_pass_log_pattern_terminates_before_timeout() {
         asset_index: None,
         access_token: None,
         ram_mb: 1024,
-        cpu_cores: Some(1),
+        cpus: Some(CpuSet::new([0])),
         priority: ProcessPriority::BelowNormal,
         connect_server: None,
         timeout_secs: 20,

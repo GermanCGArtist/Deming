@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 pub mod client;
+pub mod cpu;
 pub mod evaluator;
+pub mod log_buffer;
 pub mod scheduler;
 pub mod screenshot;
 pub mod server;
@@ -14,13 +16,18 @@ pub use client::{
     build_connect_args, ensure_default_options_txt, rule_supports_early_completion, run_client,
     strip_mojang_placeholders, supports_quick_play, ClientLaunchConfig, ClientRunOutcome,
 };
+pub use cpu::{logical_cpus, CpuSet};
 pub use evaluator::{evaluate_rule, EvaluationContext, EvaluationResult};
 pub use scheduler::{AbortHandle, ResourcePermit, ResourceScheduler};
 pub use screenshot::{
     capture_instance_screenshot, capture_pid_to_png, cloak_windows_for_pid, find_windows_for_pid,
     index_screenshots,
 };
-pub use server::{pick_free_port, write_eula, write_server_properties, ServerLaunchConfig, ServerProcess};
+pub use log_buffer::LogBuffer;
+pub use server::{
+    pick_free_port, write_eula, write_server_properties, LineTap, ServerExit, ServerHooks,
+    ServerLaunchConfig, ServerProcess,
+};
 pub use win_job::{configure_pid, configure_tokio_child, set_cpu_affinity_and_priority, JobHandle};
 
 /// Converts a filesystem path into a clean absolute path without requiring it to exist

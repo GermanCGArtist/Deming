@@ -1,0 +1,9 @@
+[21:31:58] [Server thread/INFO]: Done (6.593s)! For help, type "help"
+[21:33:46] [Server thread/INFO]: [Suite] world set up, 0 slot areas force-loaded, 26 terrain spots found
+[21:34:01] [Server thread/INFO]: [Suite] 26 of 26 bots ready after 3 s, starting
+[21:34:27] [Server thread/INFO]: [Suite] SUITE_RESULT id=terrain_clear/5e1b0aa4de pass=true script_pass=true checks=ok elapsed_ms=1984 deaths=0 reason=-
+[21:34:28] [Server thread/INFO]: [Suite] SUITE_RESULT id=terrain_nav/23886733fe pass=true script_pass=true checks=ok elapsed_ms=24258 deaths=0 reason=-
+[12:54:43] [Server thread/INFO]: [Suite] SUITE_RESULT id=terrain_nav/34a25d8e82 pass=false script_pass=false checks=failed elapsed_ms=-1 deaths=0 reason=setup failed: suite:surface: no dry ground within 256 blocks of 512 10
+[12:56:13] [Server thread/INFO]: [Suite] SUITE_RESULT id=terrain_nav/881a5a5f38 pass=false script_pass=false checks=failed elapsed_ms=388544 deaths=0 reason=script timeout; reached target: player 87.3 blocks from target
+[21:35:30] [Server thread/INFO]: [Suite] batch done: 5 cases
+[21:35:30] [Server thread/INFO]: [STDOUT]: SUITE_BATCH_DONE cases=5
